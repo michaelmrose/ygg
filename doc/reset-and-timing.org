@@ -405,7 +405,19 @@ python3 test/reset_processes_test.py -v
 bb test
 #+end_src
 
-The Python test exercises real PID-scoped termination and verifies another
-repository is not interrupted. The Clojure suite adds fake-ZFS cleanup and
+The Python suite exercises real PID-scoped termination, verifies another
+repository is not interrupted, verifies supervisor-first shutdown, and
+refuses unknown clone users. All four tests passed on Linux during the
+post-implementation review, using helper and test files verified against
+the Git blob hashes in revision 15. This is not a ZFS or JVM integration
+result.
+
+During live reporting a dependent receipt can appear after an earlier scan
+missed its prerequisite. Reporting now closes that observed receipt set
+over required predecessors by re-reading only their immutable results.
+Truly absent or invalid prerequisite receipts still fail validation.
+An already-unlinked publication temporary is allowed to disappear from a
+directory listing; an existing unsafe temporary is rejected. Regressions
+exercise these races deterministically. The Clojure suite adds fake-ZFS cleanup and
 reset coverage and a partial-history scheduling regression. Live ZFS and
 Bubblewrap integration require a Linux host configured for Ygg.

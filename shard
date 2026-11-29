@@ -312,20 +312,54 @@
                     "Missing run directory" {:name part}))
         (assoc m :jobs jobs)))))
 
+(defn- read-result! [run manifest id]
+  (let [f (io/file run "results" (str id ".edn"))
+        p (.toPath f)
+        opts (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (when (Files/exists p opts)
+      (require! (Files/isRegularFile p opts)
+                "Unsafe job result" {:job id :file (str f)})
+      (let [r (read-edn! (slurp f) (str f))]
+        (require! (and (map? r) (= :shard/job-result (:format r))
+                       (= 1 (:version r)) (= id (:id r))
+                       (= (:inventory-sha256 manifest) (:inventory-sha256 r))
+                       (terminal-statuses (:status r)))
+                  "Unrecognized or mismatched job result"
+                  {:job id :file (str f)})
+        r))))
+
 (defn- read-results! [run manifest]
-  (let [dir (io/file run "results")]
-    (into {}
-          (for [{:keys [id]} (:jobs manifest)
-                :let [f (io/file dir (str id ".edn"))]
-                :when (.exists f)]
-            (let [r (read-edn! (slurp f) (str f))]
-              (require! (and (map? r) (= :shard/job-result (:format r))
-                             (= 1 (:version r)) (= id (:id r))
-                             (= (:inventory-sha256 manifest) (:inventory-sha256 r))
-                             (terminal-statuses (:status r)))
-                        "Unrecognized or mismatched job result"
-                        {:job id :file (str f)})
-              [id r])))))
+  (into {}
+        (keep (fn [{:keys [id]}]
+                (when-let [r (read-result! run manifest id)]
+                  [id r])))
+        (:jobs manifest)))
+
+(defn- read-report-results! [run manifest]
+  ;; A live scan may miss an earlier prerequisite and then observe its
+  ;; dependent's receipt. Every required prerequisite necessarily existed
+  ;; before that dependent was published. Re-read just those missing causal
+  ;; predecessors, not unrelated new results; validate normally afterwards.
+  (let [initial (read-results! run manifest)
+        by-id (into {} (map (juxt :id identity)) (:jobs manifest))]
+    (loop [observed initial
+           pending (seq (keys initial))]
+      (if-let [id (first pending)]
+        (let [receipt (get observed id)
+              deps (:depends-on (by-id id))
+              required (if (= :blocked (:status receipt))
+                         (if (vector? (:blocked-by receipt))
+                           (filter (set (:blocked-by receipt)) deps)
+                           [])
+                         deps)
+              found (into {}
+                          (keep (fn [dep]
+                                  (when-not (contains? observed dep)
+                                    (when-let [r (read-result! run manifest dep)]
+                                      [dep r]))))
+                          required)]
+          (recur (into observed found) (concat (next pending) (keys found))))
+        observed))))
 
 (defn- atomic-claim! [run job-id]
   (let [claim (.toPath (io/file run "claims" job-id))]
@@ -1424,8 +1458,15 @@
             (check-artifact! f false)
 
             (and match (contains? job-ids (second match)))
-            (do (check-artifact! f false)
-                (swap! temporary conj n))
+            ;; Publication can unlink its temporary hard-link name between
+            ;; directory listing and inspection. Only that recognized
+            ;; transient name may disappear; existing unsafe entries fail.
+            (let [p (.toPath f)
+                  opts (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+              (cond
+                (Files/isRegularFile p opts) (swap! temporary conj n)
+                (Files/notExists p opts) nil
+                :else (check-artifact! f false)))
 
             :else (fail! "Unexpected job-result entry" {:path (str f)}))))
       (doseq [f logs]
@@ -1696,7 +1737,7 @@
         ;; Receipts precede the claim/log scan. Snapshot timeout presence
         ;; before reading starts, so a newly published timeout cannot refer
         ;; to a start that was absent from the earlier observation.
-        results (read-results! run manifest)
+        results (read-report-results! run manifest)
         artifacts (scan-artifacts! run (set (keys by-id)))
         timeout-ids (into #{} (filter #(Files/exists
                                         (.toPath (io/file run "claims" % "timeout.edn"))

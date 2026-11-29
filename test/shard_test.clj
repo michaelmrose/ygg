@@ -4151,6 +4151,62 @@ sys.exit(2)")
         (spit (file run "claims" "a" "timeout.edn") (pr-str timeout))
         (is (= :fail (get-in (report fx) [:edn :overall])))))))
 
+(deftest live-report-reconciles-only-required-missing-predecessors
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            read-results (ns-resolve ns 'read-results!)
+            report-data (ns-resolve ns 'report-data!)
+            jobs [(job "a-parent" ["true"])
+                  (job "b-middle" ["true"] ["a-parent"])
+                  (job "c-child" ["true"] ["b-middle"])
+                  (job "d-unrelated" ["true"])]]
+        (enumerate! fx jobs)
+        (doseq [{:keys [id]} jobs]
+          (seed-explain-result! fx id :passed "completed"))
+        (let [run (:run fx)
+              manifest (read-manifest fx)
+              actual (read-results run manifest)
+              observe #(with-redefs-fn
+                        {read-results (fn [& _] {"c-child" (actual "c-child")})}
+                        (fn [] (report-data (str run) false)))
+              r (observe)]
+          (is (= :incomplete (:overall r)))
+          (is (= 3 (:completed r)))
+          (is (= {"a-parent" :passed "b-middle" :passed "c-child" :passed
+                  "d-unrelated" :claimed-without-result}
+                 (into {} (map (juxt :id :status) (:jobs r)))))
+          (is (.delete (file run "results" "a-parent.edn")))
+          (is (thrown? Exception (observe))
+              "A truly missing prerequisite receipt is still invalid"))))))
+
+(deftest live-report-allows-disappearing-publication-temporary-only
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            entries (ns-resolve ns 'safe-entries!)
+            scan (ns-resolve ns 'scan-artifacts!)
+            real-entries @entries
+            run (:run fx)
+            results-dir (file run "results")
+            temp (file results-dir ".a.11111111-1111-4111-8111-111111111111.tmp")]
+        (enumerate! fx [(job "a" ["true"])])
+        (spit temp "temporary")
+        (let [r (with-redefs-fn
+                  {entries (fn [dir]
+                             (let [listing (real-entries dir)]
+                               (when (= (.getCanonicalPath results-dir)
+                                        (.getCanonicalPath (file dir)))
+                                 (is (.delete temp)))
+                               listing))}
+                  (fn [] (scan run #{"a"})))]
+          (is (= [] (:unpublished r))))
+        (is (.mkdir temp))
+        (is (thrown? Exception (scan run #{"a"}))
+            "An existing non-regular temporary entry remains invalid")))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
