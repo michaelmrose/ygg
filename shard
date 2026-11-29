@@ -558,6 +558,49 @@
 ;; An unrecorded crash is still an incomplete run and cannot be cleaned.
 (def ^:private active-job-process (atom nil))
 (def ^:private worker-interrupted? (atom false))
+
+(defn- mark-worker-interrupted! []
+  ;; Serialize the interruption boundary against terminal receipt publication.
+  ;; Never hold this monitor while waiting for a child or JVM session.
+  (locking worker-interrupted?
+    (reset! worker-interrupted? true)))
+
+(defn- launch-owned-job-process! [launch!]
+  ;; Shutdown cannot miss a child launched after its ownership snapshot.
+  (locking active-job-process
+    (require! (not @worker-interrupted?)
+              "Worker interrupted before subprocess launch; claim retained")
+    (require! (nil? @active-job-process)
+              "Previous subprocess ownership remains unresolved")
+    (let [p (launch!)]
+      (reset! active-job-process p)
+      p)))
+
+(defn- teardown-owned-job-process! [p teardown!]
+  ;; The wait loop and shutdown hook must never concurrently signal the
+  ;; same group, or signal a group belonging to a later dispatch.
+  (locking active-job-process
+    (require! (identical? p @active-job-process)
+              "Subprocess teardown does not own this dispatch")
+    ;; A legacy wait may resume after the hook has stopped its child.
+    ;; Once interrupted, never re-enter numeric-only group signalling.
+    ((if @worker-interrupted?
+       jvm-session/terminate-owned-subprocess!
+       teardown!) p)))
+
+(defn- clear-owned-job-process! [p terminated?]
+  (locking active-job-process
+    (when (and (identical? p @active-job-process) (terminated? p))
+      (reset! active-job-process nil))))
+
+(defn- interrupt-owned-job-process! []
+  (locking active-job-process
+    (when-let [^Process p @active-job-process]
+      (binding [*out* *err*]
+        (println "SHARD WORKER INTERRUPTED; terminating test session" (.pid p)))
+      ;; No numeric-only group signal after an ownership refusal.
+      (jvm-session/terminate-owned-subprocess! p))))
+
 ;; The worker-level JVM is externally supervised; shutdown must abort it
 ;; before the clone can be considered safe to clean.
 (def ^:private active-jvm-session (atom nil))
@@ -956,8 +999,8 @@
     (.put env "SHARD_JOB_ID" (:id job))
     (.put env "SHARD_WORKSPACE" (.getCanonicalPath workspace))
     (try
-      (let [p (.start builder)]
-        (reset! active-job-process p)
+      (let [p (launch-owned-job-process! #(.start builder))
+            teardown! (if decide! jvm-session/terminate-owned-subprocess! terminate-group!)]
         (try
           (record-session! run (:id job) p)
           (let [outcome (if decide!
@@ -967,12 +1010,12 @@
             (if (= :completed outcome)
               (let [exit (.exitValue p)]
                 (when (live-in-group? (.pid p))
-                  (terminate-group! p))
+                  (teardown-owned-job-process! p teardown!))
                 {:status (if (zero? exit) :passed :failed)
                  :exit-code exit
                  :duration-ms (long (/ (- (System/nanoTime) start) 1000000))})
               (if (= :abort-accepted outcome)
-                (let [proof (jvm-session/terminate-owned-subprocess! p)
+                (let [proof (teardown-owned-job-process! p jvm-session/terminate-owned-subprocess!)
                       elapsed (long (/ (- (System/nanoTime) start) 1000000))]
                   (require! (not @worker-interrupted?)
                             "Worker interrupted during subprocess abort; claim retained")
@@ -980,7 +1023,7 @@
                    (io/file run "claims" (:id job)) elapsed proof)
                   {:status :aborted :exit-code nil :duration-ms elapsed})
                 (do
-                  (terminate-group! p)
+                  (teardown-owned-job-process! p teardown!)
                   {:status :timed-out :exit-code nil
                    :duration-ms (long (/ (- (System/nanoTime) start) 1000000))}))))
           (catch Exception ex
@@ -989,18 +1032,20 @@
             ;; Do not bypass an adaptive group-ownership refusal via the
             ;; legacy signal helper. Preserve the original exception.
             (try
-              (if decide!
-                (when (or (.isAlive p) (live-in-group? (.pid p)))
-                  (jvm-session/terminate-owned-subprocess! p))
-                (when (live-in-group? (.pid p)) (terminate-group! p)))
+              (locking active-job-process
+                (when (and (identical? p @active-job-process)
+                           (or (and decide! (.isAlive p)) (live-in-group? (.pid p))))
+                  (teardown-owned-job-process! p teardown!)))
               (catch Throwable teardown
                 (when-not (identical? ex teardown)
                   (.addSuppressed teardown ex))
                 (throw teardown)))
             (throw ex))
           (finally
-            (when (and (not (.isAlive p)) (not (live-in-group? (.pid p))))
-              (reset! active-job-process nil)))))
+            (clear-owned-job-process! p
+              (fn [^Process owned]
+                (and (not (.isAlive owned))
+                     (not (live-in-group? (.pid owned)))))))))
       (catch clojure.lang.ExceptionInfo ex
         ;; An unverified process-group termination is never downgraded to a
         ;; ordinary job failure: retaining the clone is mandatory.
@@ -1145,15 +1190,16 @@
                          run manifest job session logfile worker-id start recover?))))]
     ;; A test terminated by the worker's signal handler is NOT an ordinary
     ;; failed/passed test. Leave its claim incomplete for manual recovery.
-    (require! (not @worker-interrupted?)
-              "Worker interrupted during execution; claim retained")
-    (publish-result! run manifest
-                     (merge result
-                            {:id id :runtime (:runtime job)
-                             :worker-id worker-id
-                             :started-at (str start)
-                             :completed-at (str (Instant/now))
-                             :log (str "logs/" id ".log")}))
+    (locking worker-interrupted?
+      (require! (not @worker-interrupted?)
+                "Worker interrupted during execution; claim retained")
+      (publish-result! run manifest
+                       (merge result
+                              {:id id :runtime (:runtime job)
+                               :worker-id worker-id
+                               :started-at (str start)
+                               :completed-at (str (Instant/now))
+                               :log (str "logs/" id ".log")})))
     (println "SHARD JOB" id (name (:status result)))
     (flush)
     (:status result))))
@@ -3387,6 +3433,14 @@
       :else
       (job-abort/publish-request! (io/file run "claims" id) intent))))
 
+(defn- publish-coordinator-intent! [started interrupted? publish! intent]
+  ;; Serialize with shutdown's admission boundary. Never publish a new
+  ;; request after shutdown is marked, even if a reply was already read.
+  (locking started
+    (if @interrupted?
+      {:status :interrupted}
+      (publish! intent))))
+
 (defn- emit-prompt-event! [event]
   (doseq [line (prompt-broker/event-lines event)]
     (println line))
@@ -3457,7 +3511,9 @@
                                                 broker now #(read-live-soft-notice! run manifest %))
                                                #(current-soft-dispatch? run manifest %)
                                                reader false emit-prompt-event!)]
-                              (let [result (publish-bound-abort! run manifest intent)]
+                              (let [result (publish-coordinator-intent!
+                                            started interrupted?
+                                            #(publish-bound-abort! run manifest %) intent)]
                                 (println "SHARD JOB ABORT REQUEST" (:selection intent)
                                          (name (:status result)))
                                 (flush)))))]
@@ -3522,7 +3578,9 @@
                              next-phases next-retired)))))))
           (catch Throwable ex
             (try
-              (terminate-workers! @started)
+              (locking started
+                (reset! interrupted? true)
+                (terminate-workers! @started))
               (catch Throwable teardown
                 (when-not (identical? ex teardown)
                   (.addSuppressed teardown ex))
@@ -3530,7 +3588,7 @@
             (throw ex))
           (finally (when broker (prompt-broker/close! broker)))))
       (fn []
-        (reset! interrupted? true)
+        (locking started (reset! interrupted? true))
         (when broker (prompt-broker/close! broker))
         (binding [*out* *err*]
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
@@ -3845,7 +3903,7 @@
           (register-shutdown-hook!
             #(worker! run-dir workspace runtime idle-ms stack-index)
             (fn []
-              (reset! worker-interrupted? true)
+              (mark-worker-interrupted!)
               ;; Wake an in-flight command before waiting for either lock.
               (when-let [session @active-jvm-session]
                 (jvm-session/request-cancellation! session))
@@ -3856,11 +3914,7 @@
                   (binding [*out* *err*]
                     (println "SHARD WORKER INTERRUPTED; aborting admitted JVM session"))
                   (jvm-session/abort! session)))
-              (when-let [^Process p @active-job-process]
-                (binding [*out* *err*]
-                  (println "SHARD WORKER INTERRUPTED; terminating test session"
-                           (.pid p)))
-                (terminate-group! p))))))
+              (interrupt-owned-job-process!)))))
 
       "report"
       (let [[_ run-dir format-option & trailing] args]

@@ -151,3 +151,17 @@
         (is (= expected (:kind (last @events))))
         (is (empty? (broker/pending b)))
         (finally (broker/close! b))))))
+
+(deftest closed-broker-cannot-present-or-requeue-notices
+  (let [b (broker/create {})
+        events (atom [])
+        reads (atom 0)
+        notice (example-notice "a" "w")]
+    (broker/close! b)
+    (is (nil? (broker/advance! b 0 [notice] (constantly true)
+                               (fn [] (swap! reads inc) "y")
+                               true #(swap! events conj %))))
+    (is (empty? @events))
+    (is (zero? @reads))
+    (is (empty? (broker/pending b)))
+    (is (nil? (broker/request-input! b :late (constantly "y"))))))

@@ -10,7 +10,7 @@
                                 sort vec)
                 :last-ns nil})
    :input (atom :idle)
-   :lifecycle (atom {:next-id 1 :pending (sorted-map) :warned? false})})
+   :lifecycle (atom {:next-id 1 :pending (sorted-map) :warned? false :closed? false})})
 
 (defn poll!
   "Inspect eligible jobs at most twice per second, using a monotonic clock.
@@ -83,8 +83,10 @@
   "Discard pending input. A blocked daemon reader may outlive close, but
   cannot publish a reply or keep the process alive. Do not close stdin."
   [broker]
-  (reset! (:input broker) :closed)
-  (clear-pending! broker)
+  (locking broker
+    (reset! (:input broker) :closed)
+    (swap! (:lifecycle broker) assoc :closed? true)
+    (clear-pending! broker))
   nil)
 
 (def ^:private dispatch-keys
@@ -155,8 +157,8 @@
           (swap! (:lifecycle broker) update :pending dissoc selection)
           {:kind :stale :ticket ticket})))))
 
-(defn advance!
-  "One coordinator tick. notices come from the one-shot validated scan.
+(defn- advance-open!
+  "One coordinator tick with the broker monitor held. notices come from the one-shot validated scan.
   current? is an advisory dispatch-liveness predicate, not kill authority.
   emit! receives presentation events. A nil reader is unattended mode.
   When intervention-ready? is false, never read stdin or advertise abort.
@@ -188,6 +190,16 @@
             (request-input! broker ticket read-line!))))
       (when (= :abort-intent (:kind decision))
         (select-keys (:entry decision) [:selection :dispatch])))))
+
+(defn advance!
+  "Serialize a coordinator tick against close!. The asynchronous reader
+  still never holds the broker monitor while waiting on terminal input.
+  An intent returned before close must be checked at publication."
+  [broker now-ns notices current? read-line! intervention-ready? emit!]
+  (locking broker
+    (when-not (:closed? @(:lifecycle broker))
+      (advance-open! broker now-ns notices current? read-line!
+                     intervention-ready? emit!))))
 
 (defn event-lines [{:keys [kind notice entry reason ticket]}]
   (let [number (or (:selection entry) (:selection ticket))]

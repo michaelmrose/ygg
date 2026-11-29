@@ -4716,6 +4716,53 @@ sys.exit(2)")
             (is (false? @(:cancelled? session))))
           (finally (deliver release {:type :result})))))))
 
+(deftest subprocess-ownership-and-interruption-boundaries
+  (let [embedded (persistent-shard-namespace!)
+        n (-> (:worker embedded) meta :ns)
+        active-var (ns-resolve n 'active-job-process)
+        interrupt-var (ns-resolve n 'worker-interrupted?)
+        launch! (ns-resolve n 'launch-owned-job-process!)
+        teardown! (ns-resolve n 'teardown-owned-job-process!)
+        clear! (ns-resolve n 'clear-owned-job-process!)
+        mark! (ns-resolve n 'mark-worker-interrupted!)
+        verified-var (requiring-resolve 'shard.runtime.jvm-session/terminate-owned-subprocess!)
+        publish! (ns-resolve n 'publish-coordinator-intent!)
+        active (atom nil)
+        interrupted (atom false)
+        p (Object.)
+        other (Object.)
+        events (atom [])]
+    (with-redefs-fn
+      {active-var active interrupt-var interrupted
+       verified-var (fn [owned] (swap! events conj [:verified owned]))}
+      (fn []
+        (is (identical? p (launch! (constantly p))))
+        (is (identical? p @active))
+        (is (thrown? Exception (launch! (constantly other))))
+        (is (thrown? Exception (teardown! other #(swap! events conj %))))
+        (clear! other (constantly true))
+        (is (identical? p @active))
+        (clear! p (constantly false))
+        (is (identical? p @active))
+        (teardown! p #(swap! events conj %))
+        (is (= [p] @events))
+        (clear! p (constantly true))
+        (is (nil? @active))
+        (is (identical? other (launch! (constantly other))))
+        (mark!)
+        (teardown! other #(swap! events conj [:legacy %]))
+        (clear! other (constantly true))
+        (is (thrown? Exception (launch! #(do (swap! events conj :launched) p))))
+        (is (= [p [:verified other]] @events))))
+    (let [started (atom [])
+          stopped (atom false)
+          events (atom [])
+          publish-intent! (fn [intent] (swap! events conj intent) {:status :published})]
+      (is (= :published (:status (publish! started stopped publish-intent! :first))))
+      (locking started (reset! stopped true))
+      (is (= :interrupted (:status (publish! started stopped publish-intent! :late))))
+      (is (= [:first] @events)))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

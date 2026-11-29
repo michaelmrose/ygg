@@ -753,3 +753,48 @@ including shutdown/reset races, persistent replacement, terminal
 availability and continuation has not been established. The next
 revision must address those blockers rather than expose an untested
 process-termination control. No Gesso changes.
+
+* Adaptive timeout project — revision 12: shutdown and ownership hardening
+
+The subprocess launch, teardown and ownership-clear transitions now use
+the active-process monitor. A worker interrupted before launch cannot
+start a child after the hook has taken its snapshot. The hook and the
+wait loop serialize termination; stale process handles cannot signal a
+replacement. The adaptive hard-timeout and descendant-cleanup paths
+also use verified owned group termination rather than the old numeric
+group helper. Shutdown uses the verified helper for owned subprocesses.
+A dead wrapper with unresolved descendants is a refusal, not permission
+to signal an unverified group or destroy its clone.
+
+The worker interruption boundary is serialized with result publication:
+a receipt published before the boundary remains valid, and a later
+publication is refused. Coordinator abort-request publication and new
+worker admission are serialized with its shutdown boundary. Broker
+close is serialized with its presentation tick and a closed broker
+cannot queue a new prompt. A previously returned intent must still
+pass the coordinator publication guard. The blocking terminal reader
+never holds that monitor. Added focused ownership, post-shutdown
+publication and closed-broker regression fixtures.
+
+Validation performed in the review environment: the four Python reset
+regressions passed. Git blob hashes of reset-processes.py and
+test/reset_processes_test.py in the supplied local checkout were compared
+with the revision 11 remote head and matched exactly. That validates
+the existing reset helper, not the new Clojure integration. No bb,
+Clojure CLI, Bubblewrap or ZFS executables are present; outbound GitHub
+DNS resolution also failed in the container. The new Clojure tests
+have not executed. The public soft-timeout gate remains closed.
+
+Before opening it: execute bb test on a configured host; demonstrate
+real CLI-to-worker subprocess and admitted-JVM abort, verified
+replacement and independent continuation, blocked dependents, TTY
+input and EOF, reset during pending input/accepted abort/replacement,
+and complete versus incomplete cleanup. Record exact results. The
+original twelve-revision count is not an acceptance guarantee; further
+revisions should resolve actual defects and remaining acceptance
+blockers, not merely add to the count.
+
+The interruption guard also forces any resumed legacy wait to use the
+verified teardown helper; it cannot re-enter numeric-only signalling
+after the shutdown hook has terminated its child. The ownership test
+covers this explicit transition.
