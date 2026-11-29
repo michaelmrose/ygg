@@ -3159,14 +3159,18 @@
               "A Shard worker exited abnormally; clones retained"
               {:workers outcomes :fatal-workers fatal})))
 
+(defn- terminal-job-artifact? [run id]
+  ;; A presence check is deliberately only an advisory expiry condition.
+  ;; The ordinary receipt reader still validates terminal evidence.
+  (or (Files/exists (.toPath (io/file run "results" (str id ".edn"))) no-follow)
+      (Files/exists (.toPath (io/file run "claims" id "timeout.edn")) no-follow)))
+
 (defn- read-live-soft-notice! [run manifest id]
   ;; Advisory scan only: presence of a terminal artifact suppresses a notice,
   ;; but grants no cleanup or execution authority. Reports validate receipts.
   (let [claim (io/file run "claims" id)
         event (io/file claim "soft-timeout.edn")
-        terminal? (fn []
-                    (or (Files/exists (.toPath (io/file run "results" (str id ".edn"))) no-follow)
-                        (Files/exists (.toPath (io/file claim "timeout.edn")) no-follow)))]
+        terminal? #(terminal-job-artifact? run id)]
     (cond
       (terminal?) :terminal
       (not (Files/exists (.toPath event) no-follow)) nil
@@ -3183,6 +3187,23 @@
                    :remaining-at-crossing-ms (- (:timeout-ms crossing)
                                                  (:elapsed-ms crossing)))))))))
 
+(defn- current-soft-dispatch? [run manifest dispatch]
+  ;; Workers publish a terminal receipt before claiming another job, and
+  ;; replacement requires timeout evidence. Fatal exits close the broker.
+  ;; This predicate is advisory; it does not prove process liveness or
+  ;; establish that the hard deadline has not elapsed.
+  (let [id (:id dispatch)]
+    (and (not (terminal-job-artifact? run id))
+         (= dispatch
+            (some-> (get (read-job-starts! run manifest {} #{id}) id)
+                    prompt-broker/dispatch-ticket))
+         (not (terminal-job-artifact? run id)))))
+
+(defn- emit-prompt-event! [event]
+  (doseq [line (prompt-broker/event-lines event)]
+    (println line))
+  (flush))
+
 (defn- execute-workers! [run clones manifest admitted-head]
   (let [;; Exactly one concurrently running worker per writable clone.
         ;; A clone may be reused serially after the previous runtime's
@@ -3196,6 +3217,10 @@
         policies (get-in manifest [:timeout-policy :jobs])
         broker (when (some #(= :eligible (:soft-state %)) (vals policies))
                  (prompt-broker/create policies))
+        ;; No stdin reader is invoked before the complete abort path is
+        ;; enabled. Detect the actual console, not piped standard input.
+        console (when broker (System/console))
+        reader (when console (fn [] (.readLine console)))
         launch! (fn [workspace runtime index phase]
                   ;; Publish the child under the same lock as shutdown's
                   ;; snapshot. No handoff may slip past cancellation.
@@ -3230,17 +3255,20 @@
                             "Shard run interrupted; clones retained")
                   (assert-no-running-sessions! run manifest)
                   exits)
-                (let [_ (when broker
-                          (doseq [notice (prompt-broker/poll!
-                                          broker (System/nanoTime)
-                                          #(read-live-soft-notice! run manifest %))
-                                  line (prompt-broker/notice-lines notice)]
-                            (println line))
-                          (flush))
-                      finished (->> (vals active)
+                (let [finished (->> (vals active)
                                     (filter (fn [{:keys [^Process process]}]
                                               (not (.isAlive process))))
-                                    (sort-by :index) vec)]
+                                    (sort-by :index) vec)
+                      ;; Process exits take precedence over prompt input.
+                      ;; Fatal loss closes the broker through finally.
+                      _ (when (and broker (empty? finished))
+                          (let [now (System/nanoTime)]
+                            (prompt-broker/advance!
+                             broker now
+                             (prompt-broker/poll!
+                              broker now #(read-live-soft-notice! run manifest %))
+                             #(current-soft-dispatch? run manifest %)
+                             reader false emit-prompt-event!)))]
                   (if (empty? finished)
                     (do (Thread/sleep 100)
                         (recur active exits phases retired))

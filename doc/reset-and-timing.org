@@ -625,3 +625,32 @@ policies, worker execution deadlines, or Gesso.
 Added focused broker regressions and extended the evidence fixture to
 check coordinator notice validation and terminal suppression. Babashka
 and native acceptance remain outstanding.
+
+* Adaptive timeout project — revision 8 of 12
+
+The coordinator broker now has a serialized pending queue with
+monotonically allocated, never-reused selection numbers. Each prompt
+ticket binds inventory, job, runtime, worker, start and effective
+deadline. Only one asynchronous read may exist at a time. A reply
+belongs to that ticket, never whichever job is currently displayed.
+If a prompt expires while a read blocks, later prompts stay queued
+until the old read is consumed; warnings still appear and workers
+continue. Empty, negative and unrecognized replies dismiss once.
+A positive reply produces an intent, not an execution outcome.
+
+Terminal artifacts and a changed start binding expire pending entries.
+Workers cannot advance to another job without publishing a terminal
+receipt; persistent replacements require timeout evidence. Fatal worker
+loss exits supervision and closes the broker. Exits are processed before
+input. A monotonic cutoff based on the observed remaining budget is an
+upper bound only (discovery may lag the actual crossing). The worker
+must decide hard-deadline precedence in revision 9; the broker is not
+deadline or process-termination authority.
+
+A missing console emits a single unattended warning when a crossing
+occurs; EOF/error disables input while later observations continue.
+The coordinator detects an actual console but passes intervention-ready?
+=false=, so it does not yet read stdin or offer abort. The injected
+reader and readiness seam exercise the full staged lifecycle in tests.
+Optional diagnostics-only and ignore controls remain deferred. Native
+console behavior, Babashka execution and full acceptance remain open.

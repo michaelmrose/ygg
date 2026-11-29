@@ -1,6 +1,7 @@
 (ns shard.prompt-broker
   "Coordinator-owned advisory notifications and staged asynchronous input.
-  Neither interface grants permission to terminate a dispatch.")
+  Neither interface grants permission to terminate a dispatch."
+  (:require [clojure.string :as str]))
 
 (defn create [policies]
   {:scan (atom {:remaining (->> policies
@@ -8,7 +9,8 @@
                                         (when (= :eligible (:soft-state policy)) id)))
                                 sort vec)
                 :last-ns nil})
-   :input (atom :idle)})
+   :input (atom :idle)
+   :lifecycle (atom {:next-id 1 :pending (sorted-map) :warned? false})})
 
 (defn poll!
   "Inspect eligible jobs at most twice per second, using a monotonic clock.
@@ -75,9 +77,132 @@
       (when (compare-and-set! input reply (if (= :line (:status reply)) :idle :closed))
         reply))))
 
+(declare clear-pending!)
+
 (defn close!
   "Discard pending input. A blocked daemon reader may outlive close, but
   cannot publish a reply or keep the process alive. Do not close stdin."
   [broker]
   (reset! (:input broker) :closed)
+  (clear-pending! broker)
   nil)
+
+(def ^:private dispatch-keys
+  [:inventory-sha256 :id :runtime :worker-id :started-at :timeout-ms])
+
+(defn dispatch-ticket [notice]
+  (select-keys notice dispatch-keys))
+
+(defn- clear-pending! [broker]
+  (swap! (:lifecycle broker) assoc :pending (sorted-map))
+  nil)
+
+(defn pending [broker]
+  (vals (:pending @(:lifecycle broker))))
+
+(defn- enqueue! [broker now-ns notice]
+  ;; Selection numbers belong to this broker only, and are never reused.
+  ;; This monotonic cutoff is an upper bound (the crossing may have been
+  ;; discovered late). Only the executing worker knows the exact deadline.
+  (let [{:keys [next-id]} @(:lifecycle broker)
+        entry {:selection next-id
+               :dispatch (dispatch-ticket notice)
+               :notice notice
+               :seen-ns now-ns
+               :budget-ms (:remaining-at-crossing-ms notice)}]
+    (swap! (:lifecycle broker)
+           (fn [state]
+             (-> state
+                 (update :next-id inc)
+                 (assoc-in [:pending next-id] entry))))
+    entry))
+
+(defn- expire! [broker now-ns current?]
+  (let [expired (filterv (fn [{:keys [seen-ns budget-ms dispatch]}]
+                           (or (>= (quot (- now-ns seen-ns) 1000000) budget-ms)
+                               (not (current? dispatch))))
+                         (pending broker))]
+    (swap! (:lifecycle broker) update :pending
+           #(apply dissoc % (map :selection expired)))
+    (mapv (fn [entry] {:kind :expired :entry entry}) expired)))
+
+(defn- unattended! [broker reason]
+  ;; Warn once per loss of terminal availability; crossings themselves
+  ;; continue to be emitted by poll!, even after input closes.
+  (clear-pending! broker)
+  (reset! (:input broker) :closed)
+  (when-not (:warned? @(:lifecycle broker))
+    (swap! (:lifecycle broker) assoc :warned? true)
+    {:kind :unattended :reason reason}))
+
+(defn- resolve-reply! [broker reply current?]
+  (let [{:keys [status ticket line]} reply
+        selection (:selection ticket)
+        entry (get-in @(:lifecycle broker) [:pending selection])]
+    (if (not= :line status)
+      (unattended! broker status)
+      (if (and entry
+               (= ticket (select-keys entry [:selection :dispatch]))
+               (current? (:dispatch entry)))
+        (do
+          ;; Any answer dismisses this dispatch once. Unrecognized input
+          ;; is a safe decline rather than another prompt or implicit yes.
+          (swap! (:lifecycle broker) update :pending dissoc selection)
+          {:kind (if (= "y" (str/lower-case (str/trim line)))
+                   :abort-intent :declined)
+           :entry entry})
+        (do
+          (swap! (:lifecycle broker) update :pending dissoc selection)
+          {:kind :stale :ticket ticket})))))
+
+(defn advance!
+  "One coordinator tick. notices come from the one-shot validated scan.
+  current? is an advisory dispatch-liveness predicate, not kill authority.
+  emit! receives presentation events. A nil reader is unattended mode.
+  When intervention-ready? is false, never read stdin or advertise abort.
+  A true value is a test seam until the worker abort protocol is integrated.
+  Return at most one identity-bound intent; the caller must revalidate it."
+  [broker now-ns notices current? read-line! intervention-ready? emit!]
+  (let [interactive? (and read-line! intervention-ready?
+                          (not= :closed @(:input broker)))]
+    (doseq [notice notices]
+      (emit! {:kind :notice :notice notice})
+      (when (and interactive? (current? (dispatch-ticket notice)))
+        (let [entry (enqueue! broker now-ns notice)]
+          (emit! {:kind :queued :entry entry}))))
+    (when (and (seq notices) (nil? read-line!))
+      (when-let [warning (unattended! broker :no-terminal)] (emit! warning)))
+    (doseq [event (expire! broker now-ns current?)] (emit! event))
+    (let [decision (when-let [reply (take-input! broker)]
+                     (resolve-reply! broker reply current?))]
+      (when decision (emit! decision))
+      ;; Never start another read while the previous read is outstanding.
+      ;; Expiring a displayed prompt does not rebind its blocked reader.
+      (when (and intervention-ready? read-line!
+                 (= :idle @(:input broker)))
+        (when-let [entry (first (pending broker))]
+          (let [ticket (select-keys entry [:selection :dispatch])]
+            ;; Display before arming input. The coordinator is the sole
+            ;; presenter; the worker processes write to separate log files.
+            (emit! {:kind :prompt :entry entry})
+            (request-input! broker ticket read-line!))))
+      (when (= :abort-intent (:kind decision))
+        (select-keys (:entry decision) [:selection :dispatch])))))
+
+(defn event-lines [{:keys [kind notice entry reason ticket]}]
+  (let [number (or (:selection entry) (:selection ticket))]
+    (case kind
+      :notice (notice-lines notice)
+      :queued [(str "SHARD SOFT TIMEOUT QUEUED #" number " "
+                    (get-in entry [:dispatch :id]))]
+      :prompt [(str "SHARD SOFT TIMEOUT #" number " "
+                    (get-in entry [:dispatch :id]))
+               "Abort this job? [y/N] All jobs continue while you decide."]
+      :expired [(str "SHARD SOFT TIMEOUT #" number " expired; any late answer is ignored.")]
+      :declined [(str "SHARD SOFT TIMEOUT #" number " dismissed; execution continues.")]
+      :stale [(str "SHARD SOFT TIMEOUT #" number " answer ignored: dispatch no longer current.")]
+      :unattended [(str "SHARD SOFT TIMEOUT: operator input unavailable (" (name reason)
+                        "); jobs continue until completion or hard timeout.")]
+      ;; Intent is not a terminal outcome and must not be displayed as one.
+      :abort-intent [(str "SHARD SOFT TIMEOUT #" number " abort intent recorded; awaiting worker decision.")]
+      [])))
