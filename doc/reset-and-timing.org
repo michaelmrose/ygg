@@ -933,3 +933,28 @@ test:terminal and SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE=1 bb test on the
 configured development host, then use failures to drive further
 revisions. Do not infer readiness from the number of committed tests.
 No Gesso changes.
+
+* Adaptive timeout project — revision 17: persistent abort cleanup check
+
+Final review found a concrete omission in the revision 16 cleanup
+boundary. The existing assert-no-running-sessions! reads per-job
+subprocess session.edn records; persistent JVM aborts instead retain
+their verified admitted group in abort termination evidence. The
+reconciled abort summary now retains that group identity, and
+complete-run-report! independently checks all aborted groups for live
+members while the worker lease is held. Missing, invalid or still-live
+groups refuse cleanup. The check cannot signal a historical numeric
+PID; PID reuse may conservatively refuse cleanup. Abort termination
+proofs reject process IDs outside the positive Linux signed-int range.
+
+Regression fixtures cover the admitted JVM proof summary and the
+cleanup boundary's refusal/success using an injected liveness probe;
+the existing worker acceptance fixture also checks that the report
+retains the actual verified group. Ordinary historical reports without
+aborts are unchanged. This is not an independent attestation of every
+orderly JVM shutdown or a native reset/cleanup acceptance result.
+
+No public feature enablement. Babashka, Clojure CLI, Bubblewrap and ZFS
+are absent in the review environment. The Clojure tests have not run.
+Recommend stopping implementation here until execution feedback is
+available. No Gesso changes.

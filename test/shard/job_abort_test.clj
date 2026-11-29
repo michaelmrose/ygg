@@ -128,7 +128,9 @@
         (is (thrown? Exception (reconcile nil true :subprocess-group 123)))
         (abort/publish-termination! claim 8000 proof)
         (is (= :terminated-without-receipt (:state (reconcile nil false :subprocess-group 123))))
-        (is (= :aborted (:state (reconcile aborted false :subprocess-group 123))))
+        (let [summary (reconcile aborted false :subprocess-group 123)]
+          (is (= :aborted (:state summary)))
+          (is (= 123 (:termination-process-group summary))))
         (is (thrown? Exception (reconcile aborted false :subprocess-group 124)))
         (is (thrown? Exception (reconcile aborted false :admitted-process-group nil)))
         (is (thrown? Exception (reconcile (assoc aborted :duration-ms 8001)
@@ -137,3 +139,24 @@
               record (edn/read-string (slurp f))]
           (spit f (pr-str (assoc record :elapsed-ns 10000000000)))
           (is (thrown? Exception (reconcile aborted false :subprocess-group 123))))))))
+
+(deftest admitted-jvm-abort-retains-verified-group-in-summary
+  (with-claim
+    (fn [claim]
+      (abort/publish-request! claim intent)
+      (abort/decide! (abort/decision-state) claim dispatch crossing #(sample 6000 nil))
+      (let [proof {:status :verified :mode :forced :scope :admitted-process-group
+                   :pid 123 :process-group 123 :exit-code 143
+                   :worker-id (:worker-id dispatch) :session-id "session"
+                   :runtime-fingerprint (apply str (repeat 64 "a"))
+                   :seq 1 :verified-at "2026-01-01T00:00:08Z"}
+            oversized (assoc proof :pid 2147483648 :process-group 2147483648)]
+        (is (thrown? Exception (abort/publish-termination! claim 8000 oversized)))
+        (abort/publish-termination! claim 8000 proof)
+        (let [summary (abort/reconcile! (abort/read-evidence! claim)
+                                        dispatch crossing
+                                        {:status :aborted :duration-ms 8000}
+                                        false :admitted-process-group nil)]
+          (is (= :aborted (:state summary)))
+          (is (= :admitted-process-group (:termination-scope summary)))
+          (is (= 123 (:termination-process-group summary))))))))

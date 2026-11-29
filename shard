@@ -3764,6 +3764,23 @@
                         (ex-data ex))}))
     (merge (:value planning-result) {:preflight (:value integrity-result)})))
 
+(defn- assert-no-running-abort-groups! [report]
+  ;; Called only with a reconciled report. Persistent JVMs have no
+  ;; per-job subprocess session.edn; use the verified abort evidence
+  ;; instead. This is a read-only, conservative liveness check, never
+  ;; authorization to signal a historical numeric process group.
+  (doseq [{:keys [id status abort-evidence]} (:jobs report)
+          :when (= :aborted status)]
+    (let [group (:termination-process-group abort-evidence)]
+      (require! (and (= :aborted (:state abort-evidence))
+                     (#{:subprocess-group :admitted-process-group}
+                      (:termination-scope abort-evidence))
+                     (integer? group) (<= 1 group 2147483647))
+                "Missing verified abort process group; clones retained" {:id id})
+      (require! (not (live-in-group? group))
+                "Aborted process group remains live; clones retained"
+                {:job id :process-group group}))))
+
 (defn- complete-run-report! [run manifest]
   ;; Called under the worker lease, after coordinator supervision has
   ;; completed. Receipts are necessary but not sufficient for cleanup.
@@ -3775,6 +3792,7 @@
               "Run is incomplete; preserve clones and results"
               {:run (str run)})
     (assert-no-running-sessions! run manifest)
+    (assert-no-running-abort-groups! report)
     report))
 
 (defn- run! [opts]

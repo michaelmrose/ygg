@@ -4907,6 +4907,8 @@ sys.exit(2)")
             (is (= 1 (get-in report-data [:counts :aborted])))
             (is (= :aborted (get-in entries ["a-hung" :abort-evidence :state])))
             (is (= expected-scope (:scope proof)))
+            (is (= (:process-group proof)
+                   (get-in entries ["a-hung" :abort-evidence :termination-process-group])))
             (is (= ["a-hung"] (get-in receipts ["b-dependent" :blocked-by])))
             (is (nil? (observation (entries "a-hung"))))
             (is (not (exists? (file run "claims" "a-hung" "timeout.edn"))))
@@ -5054,6 +5056,42 @@ sys.exit(2)")
             (if @safe-to-remove?
               (remove-tree! (:base fx))
               (println "ADAPTIVE RESET FIXTURE RETAINED" (str (:base fx))))))))))
+
+(deftest complete-run-cleanup-rechecks-aborted-jvm-group
+  (let [embedded (persistent-shard-namespace!)
+        n (-> (:worker embedded) meta :ns)
+        complete! (ns-resolve n 'complete-run-report!)
+        report-var (ns-resolve n 'report-data!)
+        print-var (ns-resolve n 'print-report!)
+        session-var (ns-resolve n 'assert-no-running-sessions!)
+        live-var (ns-resolve n 'live-in-group?)
+        manifest {:inventory-sha256 "fixture" :jobs [{:id "a"}]}
+        report {:inventory-sha256 "fixture" :overall :fail :total 1 :completed 1
+                :jobs [{:id "a" :status :aborted
+                        :abort-evidence {:state :aborted
+                                         :termination-scope :admitted-process-group
+                                         :termination-process-group 123}}]}
+        observed (atom [])
+        live? (atom true)
+        snapshot (atom report)]
+    (with-redefs-fn
+      {report-var (fn [_] @snapshot)
+       print-var (fn [& _] nil)
+       session-var (fn [& _] (swap! observed conj :subprocess-check))
+       live-var (fn [group] (swap! observed conj group) @live?)}
+      (fn []
+        (is (thrown-with-msg? Exception #"Aborted process group remains live"
+                              (complete! "fixture" manifest)))
+        (is (= [:subprocess-check 123] @observed))
+        (reset! live? false)
+        (is (= report (complete! "fixture" manifest)))
+        ;; Absent or invalid group identity never grants cleanup.
+        (doseq [group [nil 0 -1 2147483648]]
+          (reset! snapshot (assoc-in report [:jobs 0 :abort-evidence
+                                            :termination-process-group] group))
+          (is (thrown-with-msg? Exception #"Missing verified abort process group"
+                                (complete! "fixture" manifest))))
+        (is (= 2 (count (filter #{123} @observed))))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
