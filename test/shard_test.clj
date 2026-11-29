@@ -3382,6 +3382,62 @@ sys.exit(2)")
             (spit path (pr-str (assoc schedule :timeout-priorities bad)))
             (is (thrown? Exception (preference run manifest :jvm 1)))))))))
 
+(deftest scheduling-normalizes-queues-after-balancing
+  (let [embedded (persistent-shard-namespace!)
+        ns (-> (:worker embedded) meta :ns)
+        normalize (ns-resolve ns 'normalize-queues)
+        score (ns-resolve ns 'score-queues)
+        estimates {"small" 10 "large" 9000 "risk-a" 100
+                   "risk-b" 50 "tie-b" 1000 "tie-a" 1000}
+        priorities {"risk-a" 1 "risk-b" 2}
+        queues [["small" "risk-a" "large" "risk-b"] ["tie-b" "tie-a"] []]
+        ordered (normalize queues estimates priorities)]
+    (is (= [["risk-b" "risk-a" "large" "small"] ["tie-a" "tie-b"] []]
+           ordered))
+    (is (= (mapv frequencies queues) (mapv frequencies ordered)))
+    (is (= (score queues estimates) (score ordered estimates)))
+    (is (= ordered (normalize ordered estimates priorities)))))
+
+(deftest scheduling-normalizes-warm-start-and-optimizer-output
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            prepare (ns-resolve ns 'prepare-schedule)
+            preference (ns-resolve ns 'schedule-for-worker!)
+            improve (ns-resolve ns 'improve-queues)
+            score (ns-resolve ns 'score-queues)
+            jobs (mapv #(job % ["true"]) ["a-short" "b-long" "c-risk" "d-long"])
+            estimates {"a-short" 10 "b-long" 9000 "c-risk" 100 "d-long" 9000}
+            risks {"c-risk" 1}
+            specs [{:index 1 :runtime :jvm}]
+            warm [["a-short" "b-long" "c-risk" "d-long"]]
+            history [{:report {:overall :pass}
+                      :schedule {:worker-count 1 :runtimes [:jvm] :queues warm}}]
+            calls (atom [])]
+        (enumerate! fx jobs)
+        (let [manifest (read-manifest fx)
+              data {:history history :estimated estimates :timeout-priorities risks}
+              expected [["c-risk" "b-long" "d-long" "a-short"]]
+              ;; Simulate a legitimate optimizer permutation, without relying
+              ;; on the optimizer's wall-clock search budget in this regression.
+              optimized [["d-long" "a-short" "c-risk" "b-long"]]
+              schedule (with-redefs-fn
+                         {improve (fn [initial _ _]
+                                    (swap! calls conj initial)
+                                    optimized)}
+                         (fn [] (prepare (:project fx) manifest specs data)))
+              fresh (prepare (:project fx) manifest specs (assoc data :history []))]
+          (is (= [warm] @calls))
+          (is (= :warm-start (:origin schedule)))
+          (is (= expected (:queues schedule)))
+          (is (= expected (:queues fresh)))
+          (is (= (first (score optimized estimates))
+                 (:estimated-makespan-ms schedule)))
+          (spit (file (:run fx) "schedule.edn") (pr-str schedule))
+          (is (= (first expected)
+                 (preference (:run fx) manifest :jvm 1))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

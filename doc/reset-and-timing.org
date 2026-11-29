@@ -150,8 +150,24 @@ priority never grants ownership or bypasses a prerequisite.
 
 A persistent JVM timeout still aborts the worker and can stop the run.
 Earlier dispatch can therefore expose that failure sooner, but must not be
-mistaken for safe continuation or a guaranteed shorter complete run. Queue
-normalization and safe worker continuation remain subsequent changes.
+mistaken for safe continuation or a guaranteed shorter complete run.
+
+* Post-optimization queue normalization
+
+After selecting a fresh LPT allocation or a compatible warm-start assignment
+and running the bounded move/swap optimizer, Shard sorts each final stack
+by descending timeout count, descending estimated duration, then ascending
+job ID. This is a deterministic ordering pass, not another allocation
+search: every stack retains exactly the same members, including empty
+stacks, and both load-balance scores remain unchanged.
+
+The published schedule now reflects this ordering. Workers continue to
+prefer higher-risk jobs across compatible stacks; at equal risk they
+prefer their normalized own stack, then steal in descending duration order.
+Legacy schedules retain their stored order within equal-risk own-stack
+jobs. Prerequisite checks can still defer any not-ready job. Propagating
+priority to prerequisites and safe worker continuation remain subsequent
+changes.
 
 * Regression checks
 
