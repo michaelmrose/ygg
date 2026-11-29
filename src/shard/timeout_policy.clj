@@ -1,6 +1,6 @@
 (ns shard.timeout-policy
-  "CLI syntax and validation shared by the coordinator's timeout policy.
-  No execution deadlines are changed by parsing alone."
+  "CLI validation and pure per-job timeout policy calculation.
+  Parsing and policy resolution alone do not interrupt execution."
   (:require [clojure.string :as str]))
 
 (def max-duration-ms 86400000)
@@ -61,3 +61,60 @@
     (and (contains? opts :soft-timeout-ms)
          (not (contains? opts :timeout-factor)))
     (assoc :timeout-factor 2M)))
+
+(defn- valid-deadline? [ms]
+  (and (integer? ms) (<= 1 ms max-duration-ms)))
+
+(defn resolve-job-policy
+  "Resolve one job's policy using its effective hard deadline and a validated
+  normal-completion baseline (or nil). Preserve the provenance unchanged.
+  No scheduling fallback, wall clock, terminal or execution state is read."
+  [hard-ms opts baseline]
+  (when-not (valid-deadline? hard-ms)
+    (throw (ex-info "Invalid effective hard deadline" {:hard-ms hard-ms})))
+  (let [opts (finish-options opts)
+        policy {:hard-timeout-ms hard-ms
+                :soft-state :disabled
+                :soft-deadline-ms nil}]
+    (if-not (contains? opts :soft-timeout-ms)
+      policy
+      (let [minimum (:soft-timeout-ms opts)
+            factor (:timeout-factor opts)
+            enabled (assoc policy :soft-minimum-ms minimum
+                                  :timeout-factor factor
+                                  :baseline baseline)]
+        (when-not (valid-deadline? minimum)
+          (throw (ex-info "Invalid soft minimum" {:minimum minimum})))
+        (when-not (and (or (decimal? factor) (integer? factor)) (> factor 1))
+          (throw (ex-info "Invalid exact timeout factor" {:factor factor})))
+        (if (nil? baseline)
+          (assoc enabled :soft-state :no-history)
+          (let [duration (:duration-ms baseline)]
+            (when-not (and (map? baseline)
+                           (integer? duration) (<= 0 duration)
+                           (#{:passed :failed} (:status baseline)))
+              (throw (ex-info "Invalid normal execution baseline" {:baseline baseline})))
+            ;; Exact decimal arithmetic. Compare the unrounded product
+            ;; with the bounded hard deadline BEFORE converting to long.
+            ;; Even enormous historical durations/factors cannot wrap
+            ;; around and produce an early prompt.
+            (let [raw (max (bigdec minimum)
+                           (* (bigdec factor) (bigdec duration)))]
+              (if (>= raw hard-ms)
+                (assoc enabled :soft-state :hard-precedes)
+                (let [floor-ms (long raw)
+                      ceil-ms (if (= raw (bigdec floor-ms))
+                                floor-ms (inc floor-ms))]
+                  ;; Rounding UP can itself reach the hard deadline.
+                  (if (< ceil-ms hard-ms)
+                    (assoc enabled :soft-state :eligible
+                                   :soft-deadline-ms ceil-ms)
+                    (assoc enabled :soft-state :hard-precedes)))))))))))
+
+(defn resolve-policies
+  "Freeze the pure policy for each selected job before execution."
+  [jobs opts baselines]
+  (into (sorted-map)
+        (map (fn [{:keys [id timeout-ms]}]
+               [id (resolve-job-policy timeout-ms opts (get baselines id))]))
+        jobs))

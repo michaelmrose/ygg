@@ -511,3 +511,33 @@ Regression coverage exercises scoped/incomplete history, a timeout after
 normal completion, incompatible identity/mode, invalid history, timestamp
 ordering, tie-breaking, zero durations and unknown jobs. Babashka execution
 remains outstanding.
+
+* Adaptive timeout project — revision 4 of 12
+
+Resolve a pure policy for each selected job at run preparation from its
+effective :timeout-ms, CLI minimum and factor, and the validated latest
+normal receipt (or nil). The resolved fields are :hard-timeout-ms,
+:soft-state and :soft-deadline-ms; when soft timeout is requested retain
+:soft-minimum-ms, :timeout-factor and :baseline provenance as well.
+The possible states are :disabled, :no-history, :hard-precedes and
+:eligible. Only :eligible has a non-nil soft deadline. Missing history
+takes precedence as the explanation when no baseline exists, even if the
+minimum itself is at or beyond the hard deadline.
+
+Compute max(minimum, ceil(factor * baseline-duration)) exactly, using
+decimal arithmetic and rounding up to whole milliseconds. Compare the
+unrounded product with the hard deadline before converting to long to
+avoid numeric overflow, and check strict inequality again after rounding.
+No prompt is eligible at equality or beyond the hard deadline; never
+change either deadline to force eligibility. Zero measured duration is
+valid and still subject to the configured minimum. Policy computation
+does not inspect terminal availability or scheduling estimates. Malformed
+direct policy inputs are refused; invalid historical records are filtered
+upstream rather than supplying a fabricated baseline.
+
+The resolved map is preparatory, not published or enforced yet. The
+coordinator still refuses soft-timeout execution before mutation. Revision
+5 will bind the map to immutable run identity and validate it at admission.
+Pure regressions cover the agreed example table, numeric rounding, overflow,
+invalid inputs, mixed hard deadlines, and absence of history. Babashka
+execution remains outstanding.

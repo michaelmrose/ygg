@@ -3252,10 +3252,12 @@
                              (range 1 (inc (:workers opts))))
         data (scheduling-data root (:jobs manifest))
         specs (worker-specs virtual-clones (:jobs manifest) (:estimated data))
-        schedule (prepare-schedule root manifest specs data)]
+        schedule (prepare-schedule root manifest specs data)
+        baselines (latest-normal-executions (:history data) manifest)]
     (cond-> {:inventory effective-inventory :schedule schedule
              :job-count (count (:jobs manifest)) :selection (:selection inventory)
-             :latest-normal-executions (latest-normal-executions (:history data) manifest)}
+             :latest-normal-executions baselines
+             :timeout-policies (timeout-policy/resolve-policies (:jobs manifest) opts baselines)}
       override (assoc :hard-timeout-override-ms override
                       :declared-timeouts-ms
                       (into (sorted-map) (map (juxt :id :timeout-ms))
