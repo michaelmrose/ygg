@@ -1129,7 +1129,8 @@
          ;; Reject unsafe host cache mounts before any claim or session launch.
          _ (read-only-cache-mounts worker-env)
          allowed (filterv #(= runtime (:runtime %)) (:jobs manifest))
-         preferred (when schedule-index
+         preferred (when (or schedule-index
+                             (Files/exists (.toPath (io/file run "schedule.edn")) no-follow))
                      (schedule-for-worker! run manifest runtime schedule-index))
          by-id (into {} (map (juxt :id identity) allowed))
          matching (if preferred (mapv by-id preferred) allowed)
@@ -2076,6 +2077,13 @@
   (max (mean-duration samples)
        (reduce max 0 (map :duration-ms (filter :timed-out? samples)))))
 
+(defn- timeout-priorities [samples]
+  ;; Risk is independent of predicted occupied time: repeated confirmed
+  ;; timeouts deserve earlier dispatch even when another job costs more.
+  (into {} (keep (fn [[id observations]]
+                   (let [n (count (filter :timed-out? observations))]
+                     (when (pos? n) [id n])))) samples))
+
 (defn- scheduling-data [root jobs]
   (let [history (vec (recent-run-data root))
         samples (recent-duration-samples history (set (map :id jobs)))
@@ -2091,13 +2099,14 @@
                      (max 1000 (nth known (quot (count known) 2)))
                      60000)]
     {:history history
+     :timeout-priorities (timeout-priorities samples)
      :estimated (into {} (for [{:keys [id]} jobs]
                            [id (long (max 1 (get observed id default-ms)))]))}))
 
 (defn- prepare-schedule
   ([root manifest specs]
    (prepare-schedule root manifest specs (scheduling-data root (:jobs manifest))))
-  ([root manifest specs {:keys [history estimated]}]
+  ([root manifest specs {:keys [history estimated timeout-priorities]}]
    (let [jobs (:jobs manifest)
          fresh (lpt-queues jobs specs estimated)
          ;; A scoped run cannot eclipse a compatible older full-run queue.
@@ -2119,6 +2128,7 @@
       :worker-count (count specs)
       :runtimes (mapv :runtime specs)
       :queues improved
+      :timeout-priorities (or timeout-priorities {})
       :estimated-ms estimated
       :estimated-makespan-ms (first (score-queues improved estimated))
       :origin origin})))
@@ -2129,6 +2139,12 @@
     (require! (not (.exists destination)) "Existing run schedule")
     (spit destination (canonical-edn schedule))))
 
+(defn- prioritize-timeouts [ids priorities]
+  ;; Stable sort: equal risk retains the allocator's preferred stack order.
+  ;; All compatible risky jobs precede ordinary work, including stealable
+  ;; work on other stacks. Atomic claims and prerequisites still govern.
+  (vec (sort-by (fn [id] (- (get priorities id 0))) ids)))
+
 (defn- schedule-for-worker! [run manifest runtime index]
   (let [file (io/file run "schedule.edn")]
     (require! (Files/isRegularFile (.toPath file)
@@ -2136,7 +2152,8 @@
               "Worker schedule is absent or unsafe")
     (let [schedule (read-edn! (slurp file) "run schedule")
           ids (mapv :id (:jobs manifest))
-          queues (:queues schedule)]
+          queues (:queues schedule)
+          priorities (get schedule :timeout-priorities {})]
       (require! (and (= schedule-format (:format schedule))
                      (= 1 (:version schedule))
                      (= (:inventory-sha256 manifest)
@@ -2147,21 +2164,29 @@
                      (= (set ids) (set (mapcat identity queues)))
                      (= (count ids) (count (mapcat identity queues)))
                      (every? vector? queues)
-                     (<= 1 index (:worker-count schedule))
-                     (= runtime (nth (:runtimes schedule) (dec index)))
+                     (map? priorities)
+                     (every? (fn [[id n]]
+                               (and (contains? (set ids) id)
+                                    (integer? n) (<= 1 n duration-sample-window)))
+                             priorities)
+                     (some #{runtime} (:runtimes schedule))
+                     (or (nil? index)
+                         (and (integer? index)
+                              (<= 1 index (:worker-count schedule))
+                              (= runtime (nth (:runtimes schedule) (dec index)))))
                      (every? true?
                              (for [[runtime queue] (map vector (:runtimes schedule) queues)
                                    id queue]
                                (= runtime (:runtime
                                            (first (filter #(= id (:id %)) (:jobs manifest))))))))
                 "Worker schedule does not match the immutable job inventory")
-      (let [own (nth queues (dec index))
+      (let [own (if index (nth queues (dec index)) [])
             all-other (->> (mapcat identity queues)
                            (remove (set own))
                            (filter (set (map :id (filter #(= runtime (:runtime %))
                                                       (:jobs manifest)))))
                            (sort-by (fn [id] [(- (get (:estimated-ms schedule) id 0)) id])))]
-        (vec (concat own all-other))))))
+        (prioritize-timeouts (concat own all-other) priorities)))))
 
 ;; Run orchestration is separate from work claiming. Shard provisions verified
 ;; Ygg workspaces, publishes one immutable basket and a preferred stack plan,

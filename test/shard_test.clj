@@ -3317,6 +3317,7 @@ sys.exit(2)")
                          :queues [(mapv :id jobs)]}))
           (let [data (schedule-data root jobs)]
             (is (= :incomplete (get-in data [:history 0 :report :overall])))
+            (is (= {"hung" 1} (:timeout-priorities data)))
             (is (= {"hung" 1800000 "unknown" 60000 "unresolved" 60000}
                    (:estimated data)))))))))
 
@@ -3325,6 +3326,7 @@ sys.exit(2)")
         ns (-> (:worker embedded) meta :ns)
         samples (ns-resolve ns 'recent-duration-samples)
         estimate (ns-resolve ns 'estimated-duration)
+        risk (ns-resolve ns 'timeout-priorities)
         observation (ns-resolve ns 'duration-observation)
         history (fn [entries] (mapv (fn [entry] {:report {:jobs [entry]}}) entries))
         fast {:id "a" :status :passed :duration-ms 1000}
@@ -3339,9 +3341,46 @@ sys.exit(2)")
            (observation {:status :timed-out :duration-ms 1800000})))
     (let [recent (get (samples (history (cons fast [timeout])) #{"a"}) "a")]
       (is (= 2 (count recent)))
-      (is (= 1800200 (estimate recent))))
-    (is (= 1000 (estimate (get (samples (history (concat (repeat 8 fast) [timeout]))
-                                      #{"a"}) "a"))))))
+      (is (= 1800200 (estimate recent)))
+      (is (= {"a" 1} (risk {"a" recent}))))
+    (is (= {"a" 2} (risk (samples (history [timeout fast timeout]) #{"a"}))))
+    (let [recent (samples (history (concat (repeat 8 fast) [timeout])) #{"a"})]
+      (is (= 1000 (estimate (get recent "a"))))
+      (is (= {} (risk recent))))))
+
+(deftest scheduling-prioritizes-timeout-risk-across-compatible-stacks
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            preference (ns-resolve ns 'schedule-for-worker!)
+            prepare (ns-resolve ns 'prepare-schedule)
+            jobs (mapv #(job % ["true"]) ["ordinary" "risk-a" "risk-b" "risk-c" "long"])
+            estimates {"ordinary" 10 "risk-a" 100 "risk-b" 200 "risk-c" 300 "long" 9000}
+            risks {"risk-a" 1 "risk-b" 2 "risk-c" 2}]
+        (enumerate! fx jobs)
+        (let [manifest (read-manifest fx)
+              run (:run fx)
+              path (file run "schedule.edn")
+              specs [{:index 1 :runtime :jvm} {:index 2 :runtime :jvm}]
+              prepared (prepare (:project fx) manifest specs
+                                {:history [] :estimated estimates :timeout-priorities risks})
+              schedule (assoc prepared :queues [["ordinary" "risk-a" "risk-b"] ["risk-c" "long"]])]
+          (is (= risks (:timeout-priorities prepared)))
+          (spit path (pr-str schedule))
+          (is (= ["risk-b" "risk-c" "risk-a" "ordinary" "long"]
+                 (preference run manifest :jvm 1))
+              "Confirmed risk outranks even a much longer ordinary job")
+          (is (= ["risk-c" "risk-b" "risk-a" "long" "ordinary"]
+                 (preference run manifest :jvm nil))
+              "Reassigned workers without an original stack still prefer risk")
+          (spit path (pr-str (dissoc schedule :timeout-priorities)))
+          (is (= ["ordinary" "risk-a" "risk-b" "long" "risk-c"]
+                 (preference run manifest :jvm 1))
+              "Legacy schedules retain their prior ordering")
+          (doseq [bad [{"unknown-job" 1} {"risk-a" 9} {"risk-a" -1} nil]]
+            (spit path (pr-str (assoc schedule :timeout-priorities bad)))
+            (is (thrown? Exception (preference run manifest :jvm 1)))))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
