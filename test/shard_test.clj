@@ -3700,8 +3700,8 @@ sys.exit(2)")
         (is (= :unverified (:status @(:termination session))))
         (is (nil? (evidence session)))
         (is (some? @(:process-termination session)))
-        (is (not (.isOpen ^java.nio.channels.Channel (:channel session))))
-        (is (not (.isOpen ^java.nio.channels.Channel (:listener session))))
+        (is (not (.isOpen ^java.nio.channels.SocketChannel (:channel session))))
+        (is (not (.isOpen ^java.nio.channels.ServerSocketChannel (:listener session))))
         (with-redefs-fn
           {stop-child (fn [& _] (throw (ex-info "Must not signal extinct group" {})))}
           (fn []

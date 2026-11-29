@@ -292,9 +292,12 @@
             (stop-child! (:process session) (:admitted? session)))
           (reset! (:process-termination session)
                   (verify-process-termination! session)))
-        (doseq [channel [(:channel session) (:listener session)]]
-          (require-valid! (and (some? channel)
-                               (not (.isOpen ^java.nio.channels.Channel channel)))
+        ;; Babashka's SCI exposes these concrete socket channel classes,
+        ;; not the generic java.nio.channels.Channel interface.
+        (let [^SocketChannel channel (:channel session)
+              ^ServerSocketChannel listener (:listener session)]
+          (require-valid! (and (some? channel) (not (.isOpen channel))
+                               (some? listener) (not (.isOpen listener)))
                           :termination-unverified "JVM control transport remains open"))
         (cleanup-socket! session)
         (require-valid! (not (Files/exists ^Path (:socket-dir session) no-follow))
