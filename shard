@@ -23,7 +23,8 @@
          '[clojure.java.shell :as shell]
          '[clojure.set :as set]
          '[clojure.string :as str]
-         '[shard.runtime.jvm-session :as jvm-session])
+         '[shard.runtime.jvm-session :as jvm-session]
+         '[shard.timeout-policy :as timeout-policy])
 (import '[java.nio.file Files FileAlreadyExistsException LinkOption
           StandardCopyOption Path]
         '[java.nio.file.attribute FileAttribute PosixFilePermissions]
@@ -3068,16 +3069,17 @@
                  (println "SHARD UNSAFE TO CLEAN:" (.getMessage ex)))))))))
 
 (defn- parse-run-options! [argv]
-  (loop [args (vec argv) n nil scope nil path nil namespace nil]
+  (loop [args (vec argv) n nil scope nil path nil namespace nil timeout-opts {}]
     (cond
       (empty? args)
       (do (require! (some? n)
-                    "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]")
+                    "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]")
           (require! (<= (count (filter some? [scope path namespace])) 1)
                     "--scope, --path, and --namespace are mutually exclusive")
-          (cond-> {:workers n :scope scope}
-            path (assoc :path path)
-            namespace (assoc :namespace namespace)))
+          (merge (cond-> {:workers n :scope scope}
+                   path (assoc :path path)
+                   namespace (assoc :namespace namespace))
+                 (timeout-policy/finish-options timeout-opts)))
 
       (= "--workers" (first args))
       (do (require! (and (nil? n) (second args))
@@ -3086,20 +3088,20 @@
                             (catch Exception _ nil))]
             (require! (and parsed (<= 1 parsed 256))
                       "--workers must be 1..256")
-            (recur (subvec args 2) parsed scope path namespace)))
+            (recur (subvec args 2) parsed scope path namespace timeout-opts)))
 
       (= "--scope" (first args))
       (do (require! (and (nil? scope) (nil? path) (nil? namespace)
                          (second args)
                          (re-matches #"[a-z][a-z:]*" (second args)))
                     "Missing or duplicate --scope, or conflict with selection")
-          (recur (subvec args 2) n (second args) path namespace))
+          (recur (subvec args 2) n (second args) path namespace timeout-opts))
 
       (= "--path" (first args))
       (do (require! (and (nil? path) (nil? scope) (nil? namespace)
                          (second args) (not (str/blank? (second args))))
                     "Missing/duplicate --path, or conflict with selection")
-          (recur (subvec args 2) n scope (second args) namespace))
+          (recur (subvec args 2) n scope (second args) namespace timeout-opts))
 
       (= "--namespace" (first args))
       (do (require! (and (nil? namespace) (nil? scope) (nil? path)
@@ -3107,16 +3109,21 @@
                          (re-matches #"[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)*"
                                      (second args)))
                     "Missing/invalid/duplicate --namespace, or conflict with selection")
-          (recur (subvec args 2) n scope path (second args)))
+          (recur (subvec args 2) n scope path (second args) timeout-opts))
+
+      (contains? timeout-policy/option-keys (first args))
+      (let [updated (timeout-policy/add-option timeout-opts (first args) (second args))]
+        (recur (subvec args 2) n scope path namespace updated))
 
       (= "--inventory" (first args))
       (do (require! (and (some? n) (nil? scope) (nil? path) (nil? namespace))
                     "Cannot combine --inventory with --scope, --path, or --namespace")
           (let [cmd (vec (rest args))]
             (require! (string-vector? cmd) "Missing inventory command")
-            {:workers n :inventory-command cmd}))
+            (merge {:workers n :inventory-command cmd}
+                   (timeout-policy/finish-options timeout-opts))))
 
-      :else (fail! "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]"))))
+      :else (fail! "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]"))))
 
 (def ^:private supported-gesso-scopes
   #{"all" "quick" "jvm" "formal" "cljs" "node" "node:choreo" "node:browser"
@@ -3199,6 +3206,12 @@
     (merge (:value planning-result) {:preflight (:value integrity-result)})))
 
 (defn- run! [opts]
+  ;; Incremental implementation gate: never silently ignore an accepted
+  ;; deadline override or advertise an unavailable intervention mechanism.
+  (require! (not (contains? opts :soft-timeout-ms))
+            "Adaptive soft timeouts are not enabled yet")
+  (require! (not (contains? opts :hard-timeout-ms))
+            "Hard timeout overrides are not enabled yet")
   (let [root (.getCanonicalFile (io/file (System/getProperty "user.dir")))
         _ (ensure-root-basket! root)]
     (with-run-lock! root
@@ -3355,7 +3368,14 @@
         (explain-report! run-dir (report-data! run-dir false)))
 
       "run"
-      (run! (parse-run-options! (rest args)))
+      (if (= ["--help"] (vec (rest args)))
+        (do (println "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH]")
+            (println "       shard run --workers N [timeout options] --inventory COMMAND ARG ...")
+            (println "Timeout options (parsed but not enabled in this revision):")
+            (println "  --timeout DURATION       Hard deadline override (e.g. 15m)")
+            (println "  --soft-timeout DURATION  Minimum adaptive prompt time (e.g. 5m)")
+            (println "  --timeout-factor FACTOR  Decimal multiplier > 1 (default 2)"))
+        (run! (parse-run-options! (rest args))))
 
       "gesso-inventory"
       (let [[_ project-root & trailing] args]

@@ -571,6 +571,31 @@
         (is (str/includes? (:err missing) "sibling Shard executable")))
       (finally (remove-tree! dir)))))
 
+(deftest timeout-flags-are-forwarded-only-to-test-selection
+  (let [dir (.toFile (Files/createTempDirectory "ygg-timeout-cli-" (make-array FileAttribute 0)))
+        ygg (path dir "ygg")
+        shard (path dir "shard")
+        invoke (fn [& args]
+                 (apply sh/sh (concat [(bb-command) (.getAbsolutePath ygg)]
+                                      args [:dir (.getAbsolutePath dir)])))]
+    (try
+      (write-executable! ygg (slurp (locate-ygg!)))
+      (write-executable! shard "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+      (doseq [[selection expected] [[["model"] ["--namespace" "model"]]
+                                    [["test" "test/demo"] ["--path" "test/demo"]]]]
+        (let [r (apply invoke (concat selection ["--timeout-factor" "2.5" "-n" "6"
+                                                 "--soft-timeout" "5m" "--timeout" "15m"]))]
+          (is (= 0 (:exit r)) (pr-str r))
+          (is (= (vec (concat ["run" "--workers" "6"] expected
+                              ["--timeout" "15m" "--soft-timeout" "5m" "--timeout-factor" "2.5"]))
+                 (str/split-lines (str/trim (:out r)))))))
+      (doseq [args [["status" "--timeout" "15m"]
+                    ["reset" "--soft-timeout" "5m"]
+                    ["model" "--timeout"]
+                    ["model" "--timeout" "5m" "--timeout" "6m"]]]
+        (is (not= 0 (:exit (apply invoke args))) (pr-str args)))
+      (finally (remove-tree! dir)))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'ygg-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

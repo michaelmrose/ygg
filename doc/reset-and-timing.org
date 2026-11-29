@@ -437,3 +437,23 @@ directory listing; an existing unsafe temporary is rejected. Regressions
 exercise these races deterministically. The Clojure suite adds fake-ZFS cleanup and
 reset coverage and a partial-history scheduling regression. Live ZFS and
 Bubblewrap integration require a Linux host configured for Ygg.
+
+* Adaptive timeout project — revision 1 of 12
+
+CLI groundwork only. Shard parses --timeout, --soft-timeout and
+--timeout-factor before run preparation. Durations use whole-number h, m,
+s and ms components in descending, unique unit order; total must be 1 ms
+through 24 h, consistent with the existing job timeout bound. The factor
+is an exact decimal greater than one (default 2 when soft timeout is
+requested); it is invalid without --soft-timeout. Bare numbers are not
+durations. Flags before --inventory belong to Shard; the remaining argv
+belongs to the inventory command. Ygg's namespace/path wrapper forwards
+raw values to its version-matched Shard for semantic validation and rejects
+missing/duplicate flags and their use with non-test actions.
+
+The new options deliberately refuse execution before any run-basket or
+clone mutation until the corresponding execution policies are implemented.
+Existing invocations remain unchanged. Revision 2 will enable the hard
+override; soft intervention remains gated until its full lifecycle exists.
+No project-specific wrapper or Gesso changes are included. New pure and
+CLI regressions require Babashka execution on a configured host.

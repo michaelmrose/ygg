@@ -996,6 +996,10 @@
            "  --run RUN  Published run name (run-...) or absolute path inside"
            "             ROOT/.ygg/runs/; defaults to the safe latest symlink."
            "  -n N       Clone count for create or worker count for namespace selection."
+           "  Timeout options for test selection (not enabled yet; forwarded to Shard):"
+           "  --timeout DURATION       Hard deadline override, e.g. 15m."
+           "  --soft-timeout DURATION  Minimum adaptive prompt time, e.g. 5m."
+           "  --timeout-factor FACTOR  Decimal multiplier > 1; default 2."
            "  --edn      Available only for status and report."
            "  --summary  Compact timeline, without per-job listings."
            "  --color=... auto (TTY default), always, never; NO_COLOR disables auto color."
@@ -1033,6 +1037,14 @@
                            (catch Exception _ (fail! "-n must be integer")))]
                 (when-not (<= 1 n 256) (fail! "-n must be 1 through 256"))
                 (recur (nnext xs) (assoc parsed :n n))))
+          (#{"--timeout" "--soft-timeout" "--timeout-factor"} x)
+          ;; Preserve raw values; the version-matched Shard coordinator owns
+          ;; semantic validation and refuses flags until enforcement exists.
+          (do (when (or (nil? (second xs))
+                        (str/starts-with? (second xs) "-")
+                        (contains? (:timeout-args parsed {}) x))
+                (fail! (str "Missing or duplicate " x)))
+              (recur (nnext xs) (update parsed :timeout-args (fnil assoc {}) x (second xs))))
           (= "--run" x)
           (do (when (or (not (second xs)) (:run parsed)) (fail! "Missing or duplicate --run"))
               (recur (nnext xs) (assoc parsed :run (second xs))))
@@ -1130,7 +1142,7 @@
         (with-file-lock (run-lock-path root) "Shard run lock remains held; retry reset"
           #(with-lock root
              (fn [] (with-worker-idle root (fn [] (clean! root source true))))))))))
-(defn- run-path-tests! [root selection n namespace?]
+(defn- run-path-tests! [root selection n namespace? timeout-args]
   ;; Ygg is the user-facing interface; Shard remains the single coordinator.
   ;; The sibling executable is mandatory: never execute an unrelated `shard`
   ;; binary from PATH and silently lose the versioned admission policy.
@@ -1144,7 +1156,9 @@
                            [(.getCanonicalPath sibling)]
                            ["bb" (.getCanonicalPath sibling)])
                          ["run" "--workers" (str n)
-                          (if namespace? "--namespace" "--path") selection]))
+                          (if namespace? "--namespace" "--path") selection]
+                         (mapcat (fn [flag] (when-let [v (get timeout-args flag)] [flag v]))
+                                 ["--timeout" "--soft-timeout" "--timeout-factor"])))
         builder (ProcessBuilder. ^java.util.List cmd)]
     (.directory builder (io/file root))
     (.inheritIO builder)
@@ -1200,14 +1214,16 @@
       (fail! "--run is supported only for tail, report, explain, jobs and timeline"))
     (when (and (#{:tail :report :explain :jobs :timeline} action) (:n cli))
       (fail! "-n is not supported for tail, report, explain, jobs or timeline"))
+    (when (and (seq (:timeout-args cli)) (not (#{:test :select} action)))
+      (fail! "Timeout options are supported only for test path or namespace selection"))
     (when (= action :test)
       (when-not (and (= :test (:action cli))
                      (string? (:root cli))
                      (not (str/blank? (:root cli))))
         (fail! "Usage: ygg test TEST-PATH [-n N]")))
     (case action
-      :test (run-path-tests! root (:root cli) n false)
-      :select (run-path-tests! root (:root cli) n true)
+      :test (run-path-tests! root (:root cli) n false (:timeout-args cli))
+      :select (run-path-tests! root (:root cli) n true (:timeout-args cli))
       :tail (tail! root (cond-> cli (:all? cli) (assoc :mode :all)))
       :report (if (:timeline? cli) (timeline! root cli) (report! root cli))
       :timeline (timeline! root cli)

@@ -4247,6 +4247,39 @@ sys.exit(2)")
             (.destroyForcibly process)
             (.waitFor process 5 TimeUnit/SECONDS)))))))
 
+(deftest adaptive-timeout-cli-parses-without-enabling-execution
+  (let [embedded (persistent-shard-namespace!)
+        ns (-> (:worker embedded) meta :ns)
+        parse (ns-resolve ns 'parse-run-options!)
+        run (ns-resolve ns 'run!)]
+    (is (= {:workers 6 :scope nil} (parse ["--workers" "6"])))
+    (is (= {:workers 6 :scope "jvm" :hard-timeout-ms 900000
+            :soft-timeout-ms 300000 :timeout-factor 2M}
+           (parse ["--timeout" "15m" "--workers" "6" "--scope" "jvm"
+                   "--soft-timeout" "5m"])))
+    (is (= {:workers 1 :scope nil :namespace "model"
+            :soft-timeout-ms 300000 :timeout-factor 2.5M}
+           (parse ["--timeout-factor" "2.5" "--namespace" "model"
+                   "--soft-timeout" "5m" "--workers" "1"])))
+    (is (= {:workers 2 :inventory-command ["inventory" "--timeout" "literal"]
+            :hard-timeout-ms 900000}
+           (parse ["--workers" "2" "--timeout" "15m" "--inventory"
+                   "inventory" "--timeout" "literal"])))
+    (doseq [args [["--timeout"] ["--timeout" "0s"]
+                  ["--timeout" "5"] ["--timeout" "25h"]
+                  ["--timeout" "5m" "--timeout" "6m"]
+                  ["--soft-timeout" "5m" "--soft-timeout" "6m"]
+                  ["--timeout-factor" "2"]
+                  ["--timeout-factor" "NaN" "--soft-timeout" "5m"]
+                  ["--timeout-factor" "1" "--soft-timeout" "5m"]
+                  ["--timeout-factor" "2" "--timeout-factor" "3" "--soft-timeout" "5m"]
+                  ["--scope" "jvm" "--namespace" "model" "--timeout" "5m"]]]
+      (is (thrown? Exception (parse (into ["--workers" "1"] args))) (pr-str args)))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Hard timeout overrides are not enabled yet"
+                          (run (parse ["--workers" "1" "--timeout" "15m"]))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Adaptive soft timeouts are not enabled yet"
+                          (run (parse ["--workers" "1" "--soft-timeout" "5m"]))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
