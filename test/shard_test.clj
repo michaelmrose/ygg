@@ -91,8 +91,12 @@
          :out (slurp (.toFile log))})
       (finally (Files/deleteIfExists log)))))
 
-(defn- fixture []
-  (let [base (.toFile (Files/createTempDirectory "shard-regression-" attrs))
+(defn- fixture
+  ([] (fixture nil))
+  ([parent]
+  (let [base (.toFile (if parent
+                       (Files/createTempDirectory (.toPath (file parent)) "ygg-a-" attrs)
+                       (Files/createTempDirectory "shard-regression-" attrs)))
         project (file base "project")
         workspace (file base "workspace")
         bin (file base "bin")
@@ -104,7 +108,7 @@
         (throw (ex-info "Cannot install namespace-capable test launcher"
                         {:path (str launcher)}))))
     {:base base :project project :workspace workspace :bin bin :run run
-     :shard (shard!) :bb (bb!)}))
+     :shard (shard!) :bb (bb!)})))
 
 (defn- with-fixture [f]
   (let [fx (fixture)
@@ -4762,6 +4766,202 @@ sys.exit(2)")
       (locking started (reset! stopped true))
       (is (= :interrupted (:status (publish! started stopped publish-intent! :late))))
       (is (= [:first] @events)))))
+
+(defn- bind-adaptive-fixture! [fx embedded mode]
+  ;; Seed a valid, explicitly synthetic prior normal baseline. The
+  ;; history-selection algorithm has its own tests; this gate targets the
+  ;; real worker, broker, termination and receipt path.
+  (let [n (-> (:worker embedded) meta :ns)
+        bind! (ns-resolve n 'bind-timeout-policy!)
+        resolve-policies (requiring-resolve 'shard.timeout-policy/resolve-policies)
+        legacy (read-manifest fx)
+        first-job (first (:jobs legacy))
+        id (:id first-job)
+        opts {:soft-timeout-ms 1000 :timeout-factor 2M}
+        baseline {:run-id "run-acceptance-prior"
+                  :inventory-sha256 (:inventory-sha256 legacy)
+                  :receipt (str "results/" id ".edn")
+                  :job-id id :runtime (:runtime first-job)
+                  :unit (:unit first-job) :execution mode
+                  :worker-id "prior-worker"
+                  :completed-at "2026-10-28T00:00:00Z"
+                  :status :passed :duration-ms 200}
+        manifest (bind! legacy opts
+                        (resolve-policies (:jobs legacy) opts {id baseline}))]
+    (spit (file (:run fx) "jobs.edn") (pr-str manifest))
+    manifest))
+
+(defn- prepare-native-abort-jvm! [fx]
+  ;; The real production session launcher needs a clean Git root for
+  ;; replacement admission. All fixture writes happen in disposable
+  ;; directories, never in an application repository.
+  (let [workspace (:workspace fx)
+        test-dir (file workspace "test")]
+    (spit (file workspace "deps.edn") (pr-str {:paths ["test"]}))
+    ;; Clojure CLI caches are private/transient, not a source mutation.
+    (spit (file workspace ".gitignore") "/.cpcache/\n/.ygg/\n")
+    (persistent-fixture-ns! test-dir "shard.acceptance-hang-test"
+                            "(deftest hangs (Thread/sleep 60000) (is true))")
+    (persistent-fixture-ns! test-dir "shard.acceptance-blocked-test"
+                            "(deftest must-not-run (is false))")
+    (persistent-fixture-ns! test-dir "shard.acceptance-independent-test"
+                            "(deftest passes (is true))")
+    (doseq [argv [["git" "init" "-q"]
+                  ["git" "add" "."]
+                  ["git" "-c" "user.name=ShardTest" "-c"
+                   "user.email=shard@example.invalid" "commit" "-qm" "fixture"]]]
+      (let [r (exec! workspace argv {})]
+        (when-not (= 0 (:exit r))
+          (throw (ex-info "Cannot prepare native abort fixture Git root" r)))))
+    (enumerate-persistent!
+     fx (persistent-runtime ["clojure" "-M" "-m" "shard.worker.jvm"])
+     [(persistent-job "a-hung" "shard.acceptance-hang-test" [] 15000)
+      (persistent-job "b-dependent" "shard.acceptance-blocked-test" ["a-hung"] 15000)
+      (persistent-job "c-independent" "shard.acceptance-independent-test" [] 15000)])))
+
+(defn- exercise-adaptive-worker! [mode native]
+  ;; Native persistent staging must be visible in the sandbox's read-only
+  ;; host tree, not hidden by its private /tmp. Use a disposable home
+  ;; directory for that gate. Standalone worker cwd is the actual clone
+  ;; (required for long Unix control socket paths).
+  (let [fx (fixture (when native (System/getProperty "user.home")))
+        prior-script (System/getProperty "babashka.file")
+        worker (atom nil)
+        complete? (atom false)
+        log (file (:base fx) "acceptance-worker.log")]
+    (try
+      (System/setProperty "babashka.file" (:shard fx))
+      (when native
+        (let [shim (.toPath (file (:bin fx) "bwrap"))]
+          (Files/delete shim)
+          (Files/createSymbolicLink shim (.toPath (file native)) attrs)))
+      (binding [*fixture-bin* (.getAbsolutePath (:bin fx))]
+        (if (= :persistent-jvm mode)
+          (prepare-native-abort-jvm! fx)
+          (enumerate! fx
+                      [(assoc (job "a-hung" ["sleep" "60"]) :timeout-ms 15000)
+                       (assoc (job "b-dependent" ["false"] ["a-hung"]) :timeout-ms 15000)
+                       (assoc (job "c-independent" ["true"]) :timeout-ms 15000)]))
+        (let [embedded (persistent-shard-namespace!)
+              n (-> (:worker embedded) meta :ns)
+              manifest (bind-adaptive-fixture! fx embedded mode)
+              run (:run fx)
+              notice! (ns-resolve n 'read-live-soft-notice!)
+              current? (ns-resolve n 'current-soft-dispatch?)
+              publish! (ns-resolve n 'publish-bound-abort!)
+              verify-groups! (ns-resolve n 'assert-no-running-sessions!)
+              live-group? (ns-resolve n 'live-in-group?)
+              observation (ns-resolve n 'duration-observation)
+              create-broker (requiring-resolve 'shard.prompt-broker/create)
+              poll! (requiring-resolve 'shard.prompt-broker/poll!)
+              advance! (requiring-resolve 'shard.prompt-broker/advance!)
+              close! (requiring-resolve 'shard.prompt-broker/close!)
+              broker (create-broker (get-in manifest [:timeout-policy :jobs]))
+              events (atom [])
+              requests (atom [])
+              builder (ProcessBuilder. ^java.util.List
+                                       [(:bb fx) (:shard fx) "worker" (str run)
+                                        (str (:workspace fx)) "jvm" "1000"])]
+          (.directory builder (:workspace fx))
+          (.put (.environment builder) "PATH"
+                (str (:bin fx) java.io.File/pathSeparator (System/getenv "PATH")))
+          (.redirectErrorStream builder true)
+          (.redirectOutput builder (ProcessBuilder$Redirect/to log))
+          (reset! worker (.start builder))
+          (try
+            (let [deadline (+ (System/nanoTime) 90000000000)]
+              ;; Real coordinator broker, crossing validation and request
+              ;; publication; only terminal input is injected. The public
+              ;; CLI feature gate is NOT bypassed in the installed script.
+              (loop []
+                (when (.isAlive ^Process @worker)
+                  (when (>= (System/nanoTime) deadline)
+                    (throw (ex-info "Adaptive worker acceptance deadline" {:run (str run)})))
+                  (let [now (System/nanoTime)]
+                    (when-let [intent (advance! broker now
+                                                (poll! broker now #(notice! run manifest %))
+                                                #(current? run manifest %)
+                                                (constantly "y") true
+                                                #(swap! events conj %))]
+                      (swap! requests conj (publish! run manifest intent))))
+                  (Thread/sleep 25)
+                  (recur))))
+            (finally (close! broker)))
+          (let [exit (.exitValue ^Process @worker)
+                receipts (into {} (map (juxt :id identity)) (vals (results fx)))
+                result (report fx)
+                report-data (:edn result)
+                entries (into {} (map (juxt :id identity)) (:jobs report-data))
+                hung (get receipts "a-hung")
+                independent (get receipts "c-independent")
+                termination-file (file run "claims" "a-hung" "abort-termination.edn")
+                proof (when (exists? termination-file)
+                        (:proof (edn/read-string (slurp termination-file))))
+                expected-scope (if (= mode :persistent-jvm)
+                                 :admitted-process-group :subprocess-group)
+                expected-statuses {"a-hung" :aborted "b-dependent" :blocked
+                                   "c-independent" :passed}]
+            (is (= 0 exit) (slurp log))
+            (is (= [:published] (mapv :status @requests)))
+            (is (= 1 (count (filter #(= :prompt (:kind %)) @events))))
+            (is (= expected-statuses (into {} (map (fn [[id r]] [id (:status r)])) receipts)))
+            (is (= #{"a-hung" "b-dependent" "c-independent"} (claimed-ids fx)))
+            (is (= 1 (:exit result)) (:out result))
+            (is (= :fail (:overall report-data)))
+            (is (= 3 (:completed report-data)))
+            (is (= 1 (get-in report-data [:counts :aborted])))
+            (is (= :aborted (get-in entries ["a-hung" :abort-evidence :state])))
+            (is (= expected-scope (:scope proof)))
+            (is (= ["a-hung"] (get-in receipts ["b-dependent" :blocked-by])))
+            (is (nil? (observation (entries "a-hung"))))
+            (is (not (exists? (file run "claims" "a-hung" "timeout.edn"))))
+            (if (= mode :persistent-jvm)
+              (do (is (not= (:worker-id hung) (:worker-id independent)))
+                  (is (str/includes? (slurp log) "SHARD JVM REPLACEMENT ADMITTED")))
+              (is (= (:worker-id hung) (:worker-id independent))))
+            ;; A terminal receipt alone is not evidence that the host group
+            ;; has gone away. Verify native process disappearance separately.
+            (when (and (= 0 exit) (= expected-scope (:scope proof))
+                       (integer? (:process-group proof)) (pos? (:process-group proof)))
+              (verify-groups! run manifest)
+              (let [dead? (not (live-group? (:process-group proof)))]
+                (is dead? "Aborted host process group must be gone")
+                (when (and dead? (= :fail (:overall report-data))
+                           (= expected-statuses
+                              (into {} (map (fn [[id r]] [id (:status r)])) receipts)))
+                  (reset! complete? true)))))))
+      (finally
+        (when-let [^Process p @worker]
+          (when (.isAlive p)
+            (.destroy p)
+            ;; Do not delete an unresolved fixture or forcibly kill an
+            ;; unverified descendant group from this test harness.
+            (.waitFor p 35 TimeUnit/SECONDS)))
+        (if prior-script
+          (System/setProperty "babashka.file" prior-script)
+          (System/clearProperty "babashka.file"))
+        (if @complete?
+          (remove-tree! (:base fx))
+          (println "ADAPTIVE ACCEPTANCE FIXTURE RETAINED" (str (:base fx))))))))
+
+(deftest adaptive-real-subprocess-worker-abort-and-continuation
+  ;; Same namespace-capable shim as ordinary worker regression tests.
+  ;; Real worker process and actual process-group teardown, not native
+  ;; Bubblewrap mount or ZFS acceptance.
+  (exercise-adaptive-worker! :subprocess nil))
+
+(deftest adaptive-native-worker-abort-and-replacement
+  ;; Opt-in expensive gate. No fallback to the shim or injected JVM
+  ;; session when explicitly required.
+  (let [required? (= "1" (System/getenv "SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE"))
+        native (native-bwrap-path)]
+    (if-not required?
+      (println "SKIP native adaptive acceptance: set SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE=1")
+      (if-not native
+        (is false "Native adaptive acceptance requires actual Bubblewrap")
+        (do
+          (exercise-adaptive-worker! :subprocess native)
+          (exercise-adaptive-worker! :persistent-jvm native))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]

@@ -798,3 +798,50 @@ The interruption guard also forces any resumed legacy wait to use the
 verified teardown helper; it cannot re-enter numeric-only signalling
 after the shutdown hook has terminated its child. The ownership test
 covers this explicit transition.
+
+* Adaptive timeout project — revision 13: worker-path acceptance gates
+
+Added a full worker-path regression to test/shard_test.clj. It publishes
+a validated immutable policy with an explicitly synthetic historical
+baseline, launches the real standalone Shard worker, and drives the
+actual coordinator broker using an injected positive line reader. The
+same publisher, worker arbitration, group teardown, terminal receipt
+and reporter used by production are exercised, not synthetic terminal
+receipts. The scenario demands one request, an aborted job, a blocked
+dependent, successful independent work, a nonpassing complete report,
+no timeout receipt or scheduling sample for the aborted job, and a
+separate host process-group disappearance check. This default gate
+uses the existing namespace-capable test shim, not native Bubblewrap
+mount guarantees or ZFS. The installed public feature gate remains
+unchanged; no production environment flag bypasses it.
+
+An explicit native gate repeats the case with real Bubblewrap and then
+with an actual owned, admitted Clojure JVM session and fresh Git-bound
+replacement. The persistent case additionally requires a different
+worker identity for the independent job and the replacement admission
+log marker. The native fixture is created outside private /tmp so the
+staged read-only worker sources remain visible in the sandbox, and
+launches its worker with the real workspace as cwd. It requires an
+installed Clojure CLI and already cached Clojure dependencies, since
+native test execution is offline. It never falls back to a shim or
+injected JVM when required. An unresolved test fixture is retained for
+diagnosis, and a still-running owned worker receives bounded graceful
+shutdown rather than an unverified group signal from the test harness.
+
+Run on the configured Linux development host from the Ygg repository:
+
+#+begin_src sh
+bb test
+SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE=1 bb test
+#+end_src
+
+The latter additionally requires native Bubblewrap (use the existing
+SHARD_TEST_NATIVE_BWRAP path override if necessary), Clojure CLI and
+local dependency caches. A missing native executable or failed
+admission is a failure, not a skip in required mode. The normal test
+suite deliberately skips the expensive native adaptive test unless
+requested. These gates test the worker path with scripted input; actual
+TTY behavior, public CLI planning/cleanup, native ZFS and reset during
+intervention still need separate acceptance. They have not executed in
+the review environment: Java exists but bb, Clojure CLI, Bubblewrap and
+ZFS are unavailable. No Gesso source or configuration changed.
