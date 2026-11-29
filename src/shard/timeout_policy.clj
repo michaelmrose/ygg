@@ -118,3 +118,14 @@
         (map (fn [{:keys [id timeout-ms]}]
                [id (resolve-job-policy timeout-ms opts (get baselines id))]))
         jobs))
+
+(defn policy-options [opts]
+  (select-keys (finish-options opts) [:soft-timeout-ms :timeout-factor]))
+
+(defn policy-envelope [opts policies]
+  {:format :shard/timeout-policy :version 1
+   :options (policy-options opts) :jobs policies})
+
+(defn coverage [policies]
+  (merge (zipmap [:disabled :no-history :hard-precedes :eligible] (repeat 0))
+         (frequencies (map :soft-state (vals policies)))))

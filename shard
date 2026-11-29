@@ -267,6 +267,63 @@
        :runtimes runtimes
        :jobs jobs})))
 
+(defn- inventory-identity [manifest]
+  (cond-> (select-keys manifest [:project-root :runtimes :jobs])
+    (= 2 (:version manifest))
+    (assoc :timeout-policy (:timeout-policy manifest))))
+
+(defn- validate-timeout-policy! [manifest]
+  (let [envelope (:timeout-policy manifest)
+        opts (:options envelope)
+        policies (:jobs envelope)
+        jobs (:jobs manifest)
+        ids (set (map :id jobs))]
+    (require! (and (map? envelope)
+                   (= #{:format :version :options :jobs} (set (keys envelope)))
+                   (= :shard/timeout-policy (:format envelope))
+                   (= 1 (:version envelope))
+                   (map? opts)
+                   (= opts (timeout-policy/policy-options opts))
+                   (map? policies)
+                   (= ids (set (keys policies))))
+              "Invalid run timeout policy envelope")
+    (doseq [{:keys [id runtime unit timeout-ms]} jobs]
+      (let [policy (get policies id)
+            baseline (:baseline policy)]
+        (when (some? baseline)
+          (require! (and (map? baseline)
+                         (= #{:run-id :inventory-sha256 :receipt :job-id :runtime
+                              :unit :execution :worker-id :completed-at :status :duration-ms}
+                            (set (keys baseline)))
+                         (id? (:run-id baseline))
+                         (string? (:inventory-sha256 baseline))
+                         (re-matches #"[0-9a-f]{64}" (:inventory-sha256 baseline))
+                         (= (str "results/" id ".edn") (:receipt baseline))
+                         (= id (:job-id baseline))
+                         (= runtime (:runtime baseline))
+                         (= unit (:unit baseline))
+                         (= (get-in manifest [:runtimes runtime :execution] :subprocess)
+                            (:execution baseline))
+                         (string? (:worker-id baseline))
+                         (not (str/blank? (:worker-id baseline)))
+                         (string? (:completed-at baseline)))
+                    "Invalid timeout baseline identity" {:id id})
+          (try
+            (Instant/parse (:completed-at baseline))
+            (catch Exception _
+              (fail! "Invalid timeout baseline completion timestamp" {:id id}))))
+        ;; Recompute rather than trusting a serialized threshold or state.
+        (require! (= policy (timeout-policy/resolve-job-policy timeout-ms opts baseline))
+                  "Run timeout policy disagrees with effective job deadline or baseline"
+                  {:id id})))
+    manifest))
+
+(defn- bind-timeout-policy! [manifest opts policies]
+  (let [bound (validate-timeout-policy!
+                (assoc manifest :version 2
+                                :timeout-policy (timeout-policy/policy-envelope opts policies)))]
+    (assoc bound :inventory-sha256 (digest (canonical-edn (inventory-identity bound))))))
+
 (defn- publish! [destination manifest]
   (let [dir (.toPath (io/file destination))
         ;; Requiring a new run directory makes run publication exclusive.
@@ -297,11 +354,14 @@
   (let [f (io/file run "jobs.edn")]
     (require! (.isFile f) "Run has no published jobs.edn" {:run (str run)})
     (let [m (read-edn! (slurp f) "run manifest")]
-      (require! (and (= :shard/jobs (:format m)) (= 1 (:version m)))
-                "Unsupported run-manifest format")
+      (require! (and (= :shard/jobs (:format m))
+                     (#{1 2} (:version m))
+                     (= (= 2 (:version m)) (contains? m :timeout-policy)))
+                "Unsupported run-manifest format or timeout policy")
       (let [runtimes (validate-runtimes! (:runtimes m))
             jobs (validate-jobs! (:jobs m) runtimes)
-            inventory {:project-root (:project-root m) :runtimes runtimes :jobs jobs}]
+            validated (assoc m :runtimes runtimes :jobs jobs)
+            inventory (inventory-identity validated)]
         (require! (= (:inventory-sha256 m) (digest (canonical-edn inventory)))
                   "Run-manifest fingerprint mismatch")
         (require! (and (string? (:project-root m))
@@ -311,7 +371,9 @@
           (require! (Files/isDirectory (.toPath (io/file run part))
                                        (make-array LinkOption 0))
                     "Missing run directory" {:name part}))
-        (assoc m :jobs jobs)))))
+        (if (= 2 (:version m))
+          (validate-timeout-policy! validated)
+          validated)))))
 
 (defn- read-result! [run manifest id]
   (let [f (io/file run "results" (str id ".edn"))
@@ -3332,6 +3394,12 @@
           (when-let [{:keys [requested resolved count]} (:selection preparation)]
             (println "SHARD NAMESPACE" requested "=>" resolved (str "(" count " jobs)")))
           (println "SHARD PREPARED" (:job-count preparation) "jobs")
+          (when (contains? opts :soft-timeout-ms)
+            (let [counts (timeout-policy/coverage (:timeout-policies preparation))]
+              (println "SHARD SOFT TIMEOUT COVERAGE"
+                       "eligible" (:eligible counts)
+                       "no-history" (:no-history counts)
+                       "hard-precedes" (:hard-precedes counts))))
           (when-let [override (:hard-timeout-override-ms preparation)]
             (println "SHARD HARD TIMEOUT OVERRIDE" override "ms"
                      "for" (:job-count preparation) "jobs"))
@@ -3345,7 +3413,9 @@
                   (fn []
                     (let [status (ygg-status! root)
                           clones (checked-clones! root status (:workers opts) head)
-                          manifest (inventory-manifest! root head status inventory)
+                          manifest (bind-timeout-policy!
+                                     (inventory-manifest! root head status inventory)
+                                     opts (:timeout-policies preparation))
                           specs (worker-specs clones (:jobs manifest)
                                               (get-in preparation [:schedule :estimated-ms]))
                           ;; Source identity changes on snapshot creation;

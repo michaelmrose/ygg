@@ -541,3 +541,33 @@ coordinator still refuses soft-timeout execution before mutation. Revision
 Pure regressions cover the agreed example table, numeric rounding, overflow,
 invalid inputs, mixed hard deadlines, and absence of history. Babashka
 execution remains outstanding.
+
+* Adaptive timeout project — revision 5 of 12
+
+Coordinated runs publish version-2 jobs.edn with a :timeout-policy
+envelope (format :shard/timeout-policy, version 1, global :options and
+complete per-job :jobs map). The existing inventory SHA-256 binds the
+effective inventory and the policy envelope together. Schedule, start,
+timeout, and result evidence continue to bind to that same digest.
+Standalone enumeration and old history retain version 1; version 1
+must not contain an unbound timeout policy. Old readers reject version 2
+rather than silently ignoring the policy. The final inventory is bound
+after real clone identities are known and before publication/launch.
+
+Every manifest read checks exact policy coverage, option/envelope shape,
+baseline receipt identity and timestamp, and recomputes each threshold
+and state against the effective job deadline. Invalid evidence is rejected
+before worker admission. Historical provenance is frozen in the policy;
+workers need not re-read old runs or depend on their continued availability.
+The digest protects consistency, not authenticity against a privileged
+actor rewriting the complete basket. The existing read-only sandbox
+boundary still governs project processes.
+
+Startup coverage reporting counts eligible, missing history and
+hard-precedes states when soft timeout is requested. Ordinary invocations
+publish disabled policies without additional coverage output. The
+soft-timeout CLI gate remains in place until interactive cancellation
+is implemented; coverage for enabled policies is exercised through
+fixtures for now. New regressions cover version-1 compatibility,
+version-2 round trips, tampering even with recomputed digests, and refusal
+before admission. Babashka execution remains outstanding.

@@ -4426,6 +4426,91 @@ sys.exit(2)")
           (is (= actual (:latest-normal-executions plan))))
         (is (exists? first-run))))))
 
+(deftest immutable-timeout-policy-is-validated-and-bound-to-manifest-identity
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            n (-> (:worker embedded) meta :ns)
+            bind (ns-resolve n 'bind-timeout-policy!)
+            read-manifest! (ns-resolve n 'read-manifest!)
+            resolve-policies (requiring-resolve 'shard.timeout-policy/resolve-policies)
+            coverage (requiring-resolve 'shard.timeout-policy/coverage)
+            inventory-identity (ns-resolve n 'inventory-identity)
+            jobs [(assoc (job "a" ["true"]) :timeout-ms 900000)
+                  (assoc (job "b" ["true"]) :timeout-ms 900000)
+                  (assoc (job "c" ["true"]) :timeout-ms 900000)]
+            opts {:soft-timeout-ms 300000 :timeout-factor 2M}]
+        (enumerate! fx jobs)
+        (let [run (:run fx)
+              path (file run "jobs.edn")
+              legacy (read-manifest fx)
+              baseline (fn [id ms]
+                         {:run-id "run-prior" :inventory-sha256 (:inventory-sha256 legacy)
+                          :receipt (str "results/" id ".edn") :job-id id
+                          :runtime :jvm :unit {:type :namespace}
+                          :execution :subprocess :worker-id "previous-worker"
+                          :completed-at "2026-10-28T00:00:01Z"
+                          :status :passed :duration-ms ms})
+              policies (resolve-policies (:jobs legacy) opts
+                                         {"a" (baseline "a" 120000)
+                                          "b" (baseline "b" 600000)})
+              bound (bind legacy opts policies)
+              rehash (fn [m] (assoc m :inventory-sha256
+                                     ((:digest embedded)
+                                      ((:canonical embedded) (inventory-identity m)))))
+              write! (fn [m] (spit path (pr-str m)))]
+          (is (= legacy (read-manifest! run)))
+          (is (= 2 (:version bound)))
+          (is (not= (:inventory-sha256 legacy) (:inventory-sha256 bound)))
+          (is (= {:disabled 0 :eligible 1 :no-history 1 :hard-precedes 1}
+                 (coverage policies)))
+          (write! bound)
+          (is (= bound (read-manifest! run)))
+          (is (= 300000 (get-in bound [:timeout-policy :jobs "a" :soft-deadline-ms])))
+          (is (nil? (get-in bound [:timeout-policy :jobs "b" :soft-deadline-ms])))
+          (is (nil? (get-in bound [:timeout-policy :jobs "c" :soft-deadline-ms])))
+          ;; A change without a digest update is rejected even if still
+          ;; structurally valid; rehashing malformed policies is not enough.
+          (write! (assoc-in bound [:timeout-policy :jobs "a" :baseline :worker-id] "other"))
+          (is (thrown? Exception (read-manifest! run)))
+          (doseq [invalid [(update-in bound [:timeout-policy :jobs] dissoc "c")
+                           (assoc-in bound [:timeout-policy :jobs "a" :soft-deadline-ms] 1)
+                           (assoc-in bound [:timeout-policy :jobs "a" :hard-timeout-ms] 1)
+                           (assoc-in bound [:timeout-policy :jobs "a" :baseline :runtime] :node)
+                           (assoc-in bound [:timeout-policy :jobs "a" :baseline :receipt] "../a.edn")
+                           (assoc-in bound [:timeout-policy :jobs "a" :baseline :completed-at] "invalid")
+                           (assoc-in bound [:timeout-policy :jobs "b" :soft-state] :eligible)
+                           (assoc-in bound [:timeout-policy :options :unrecognized] true)]]
+            (write! (rehash invalid))
+            (is (thrown? Exception (read-manifest! run))))
+          (write! (dissoc bound :timeout-policy))
+          (is (thrown? Exception (read-manifest! run)))
+          (write! (assoc legacy :timeout-policy (:timeout-policy bound)))
+          (is (thrown? Exception (read-manifest! run)))
+          (write! legacy)
+          (is (= legacy (read-manifest! run))))))))
+
+(deftest timeout-policy-refusal-precedes-worker-admission
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            n (-> (:worker embedded) meta :ns)
+            bind (ns-resolve n 'bind-timeout-policy!)
+            resolve-policies (requiring-resolve 'shard.timeout-policy/resolve-policies)
+            probes (atom 0)]
+        (enumerate! fx [(job "a" ["true"])])
+        (let [legacy (read-manifest fx)
+              bound (bind legacy {} (resolve-policies (:jobs legacy) {} {}))]
+          (spit (file (:run fx) "jobs.edn")
+                (pr-str (assoc-in bound [:timeout-policy :jobs "a" :soft-state] :eligible)))
+          (with-redefs-fn {(:preflight embedded) (fn [& _] (swap! probes inc))}
+            (fn []
+              (is (thrown? Exception
+                           ((:worker embedded) (str (:run fx)) (str (:workspace fx))
+                            "jvm" 0 nil)))))
+          (is (zero? @probes))
+          (is (empty? (seq (.listFiles (file (:run fx) "claims"))))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
