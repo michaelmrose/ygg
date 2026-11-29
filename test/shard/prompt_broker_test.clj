@@ -59,8 +59,8 @@
 
 (deftest observation-output-does-not-offer-an-abort
   (is (= ["SHARD SOFT TIMEOUT OBSERVED a worker w runtime jvm"
-          "  Last normal execution: 2000 ms; elapsed: 5000 ms"
-          "  Hard budget remaining at observation: 10000 ms"
+          "  Last normal execution: 2s; elapsed at observation: 5s"
+          "  Hard budget remaining at observation: 10s"
           "  Advisory only; execution continues."]
          (broker/notice-lines {:id "a" :worker-id "w" :runtime :jvm
                                :baseline-ms 2000 :elapsed-ms 5000
@@ -165,3 +165,20 @@
     (is (zero? @reads))
     (is (empty? (broker/pending b)))
     (is (nil? (broker/request-input! b :late (constantly "y"))))))
+
+(deftest exact-duration-formatting-and-prompt-context
+  (doseq [[ms expected] [[0 "0ms"] [1 "1ms"] [999 "999ms"]
+                         [1000 "1s"] [1234 "1s 234ms"] [60000 "1m"]
+                         [300000 "5m"] [3661001 "1h 1m 1s 1ms"]]]
+    (is (= expected (broker/duration-text ms))))
+  (let [notice (example-notice "a" "w")
+        entry {:selection 3 :dispatch (broker/dispatch-ticket notice)
+               :notice notice}]
+    (is (= ["SHARD SOFT TIMEOUT #3 a worker w runtime jvm"
+            "  Last normal execution: 2s; elapsed at observation: 5s"
+            "  Hard budget remaining at observation: 5s"
+            "Abort this job? [y/N] All jobs continue while you decide."]
+           (broker/event-lines {:kind :prompt :entry entry})))
+    (is (= ["SHARD SOFT TIMEOUT #3 expired; any late answer is ignored."
+            "  If its question is still displayed, press Enter to dismiss it."]
+           (broker/event-lines {:kind :expired :entry entry})))))

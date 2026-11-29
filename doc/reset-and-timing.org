@@ -845,3 +845,35 @@ TTY behavior, public CLI planning/cleanup, native ZFS and reset during
 intervention still need separate acceptance. They have not executed in
 the review environment: Java exists but bb, Clojure CLI, Bubblewrap and
 ZFS are unavailable. No Gesso source or configuration changed.
+
+* Adaptive timeout project — revision 14: terminal boundary acceptance
+
+The prompt broker now owns the production console-reader constructor.
+It admits interactive input only when System/console is present, captures
+the existing stdin binding and reads ordinary lines in the daemon
+reader. It does not use Console.readLine's console output monitor,
+open /dev/tty, or treat a piped yes as operator consent. The public
+coordinator still passes intervention-ready? false.
+
+Soft-crossing notices and actual queued questions use exact human-readable
+durations (hours, minutes, seconds, milliseconds). Every question repeats
+the job, worker, runtime and observed timing context; the remaining
+budget is explicitly at observation, not a fresh deadline estimate.
+An expired displayed question tells the operator to press Enter to
+dismiss it, while later questions remain queued.
+
+Added a test-only Babashka probe and Python standard-library PTY
+acceptance runner, available from the Ygg root as =bb test:terminal=.
+The gate must observe a real console and check positive reply, empty
+decline, terminal EOF, unanswered process exit, printing expiry while
+input blocks, rejection of a stale positive reply and noninteractive
+piped input. It directly owns its probe process and bounds reads and
+shutdown; no production flag bypasses the adaptive feature gate, and
+no real jobs, ZFS or Bubblewrap are involved. The Python runner requires
+bb explicitly instead of silently skipping a missing executable.
+
+This remains an unexecuted native Babashka acceptance gate in the
+review environment (bb unavailable). The fixture deliberately tests
+terminal/broker behavior, not the full production CLI-to-worker path.
+Do not open the public gate until actual execution and integration
+evidence is available. No changes to Gesso.

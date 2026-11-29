@@ -32,18 +32,45 @@
         (reset! (:scan broker) {:remaining waiting :last-ns now-ns})
         notices))))
 
-(defn notice-lines [{:keys [id worker-id runtime baseline-ms elapsed-ms
-                           remaining-at-crossing-ms]}]
-  [(str "SHARD SOFT TIMEOUT OBSERVED " id
-        " worker " worker-id " runtime " (name runtime))
-   (str "  Last normal execution: " baseline-ms " ms; elapsed: " elapsed-ms " ms")
-   (str "  Hard budget remaining at observation: " remaining-at-crossing-ms " ms")
-   "  Advisory only; execution continues."])
+(defn console-reader
+  "Return a blocking line reader only for a JVM-recognized console.
+  Capture the coordinator's stdin binding; never read piped input or open
+  /dev/tty behind the caller's back. Use the ordinary input stream, not
+  Console.readLine, so a blocked reader does not own the console's output
+  monitor. Call only from the asynchronous broker input thread."
+  []
+  (when (System/console)
+    (let [input *in*]
+      (fn [] (binding [*in* input] (read-line))))))
+
+(defn duration-text [ms]
+  (let [h (quot ms 3600000)
+        m (quot (rem ms 3600000) 60000)
+        s (quot (rem ms 60000) 1000)
+        fraction (rem ms 1000)]
+    (str/join " "
+              (cond-> []
+                (pos? h) (conj (str h "h"))
+                (pos? m) (conj (str m "m"))
+                (pos? s) (conj (str s "s"))
+                (or (pos? fraction) (zero? ms)) (conj (str fraction "ms"))))))
+
+(defn- timing-lines [{:keys [baseline-ms elapsed-ms remaining-at-crossing-ms]}]
+  [(str "  Last normal execution: " (duration-text baseline-ms)
+        "; elapsed at observation: " (duration-text elapsed-ms))
+   (str "  Hard budget remaining at observation: "
+        (duration-text remaining-at-crossing-ms))])
+
+(defn notice-lines [{:keys [id worker-id runtime] :as notice}]
+  (into [(str "SHARD SOFT TIMEOUT OBSERVED " id
+              " worker " worker-id " runtime " (name runtime))]
+        (concat (timing-lines notice)
+                ["  Advisory only; execution continues."])))
 
 (defn request-input!
   "Stage one identity-bound line read, without blocking the coordinator.
   read-line! is an injected blocking terminal reader. It must not mutate
-  coordinator/worker state. No real terminal reader is installed yet."
+  coordinator/worker state. The production reader is separately gated."
   [broker ticket read-line!]
   (let [input (:input broker)
         waiting {:status :reading :ticket ticket}]
@@ -207,10 +234,14 @@
       :notice (notice-lines notice)
       :queued [(str "SHARD SOFT TIMEOUT QUEUED #" number " "
                     (get-in entry [:dispatch :id]))]
-      :prompt [(str "SHARD SOFT TIMEOUT #" number " "
-                    (get-in entry [:dispatch :id]))
-               "Abort this job? [y/N] All jobs continue while you decide."]
-      :expired [(str "SHARD SOFT TIMEOUT #" number " expired; any late answer is ignored.")]
+      :prompt (into [(str "SHARD SOFT TIMEOUT #" number " "
+                          (get-in entry [:dispatch :id])
+                          " worker " (get-in entry [:dispatch :worker-id])
+                          " runtime " (name (get-in entry [:dispatch :runtime])))]
+                    (concat (timing-lines (:notice entry))
+                            ["Abort this job? [y/N] All jobs continue while you decide."]))
+      :expired [(str "SHARD SOFT TIMEOUT #" number " expired; any late answer is ignored.")
+                "  If its question is still displayed, press Enter to dismiss it."]
       :declined [(str "SHARD SOFT TIMEOUT #" number " dismissed; execution continues.")]
       :stale [(str "SHARD SOFT TIMEOUT #" number " answer ignored: dispatch no longer current.")]
       :unattended [(str "SHARD SOFT TIMEOUT: operator input unavailable (" (name reason)

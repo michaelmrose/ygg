@@ -3461,8 +3461,7 @@
                  (prompt-broker/create policies))
         ;; No stdin reader is invoked before the complete abort path is
         ;; enabled. Detect the actual console, not piped standard input.
-        console (when broker (System/console))
-        reader (when console (fn [] (.readLine console)))
+        reader (when broker (prompt-broker/console-reader))
         launch! (fn [workspace runtime index phase]
                   ;; Publish the child under the same lock as shutdown's
                   ;; snapshot. No handoff may slip past cancellation.

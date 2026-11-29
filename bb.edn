@@ -37,4 +37,7 @@
        (require ns))
      (let [{:keys [fail error]} (apply t/run-tests namespaces)]
        (when (pos? (+ fail error))
-         (System/exit 1))))}}}
+         (System/exit 1))))}
+  test:terminal
+  {:doc "Require real PTY acceptance of adaptive terminal input (Linux, Python 3, bb)."
+   :task (shell "python3" "test/terminal_acceptance_test.py")}}}
