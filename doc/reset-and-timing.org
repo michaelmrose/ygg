@@ -283,13 +283,40 @@ if cleanup fails.
 
 This operation does not claim, retry, or complete any job. The caller must
 use the returned session, worker identity and environment for future
-receipts. Existing workers do not invoke it yet: timeout receipt publication,
-claim-loop continuation and final ownership cleanup are the next revision.
+receipts. The worker loop now invokes this operation only when another executable
+job is claimed after a recoverable timeout. See below.
 A Git cleanliness check is not a pristine-clone proof: ignored files and
 existing writable project artifacts can remain, as with ordinary sequential
 jobs. No application files are deleted or reset. Regressions cover missing
 or mismatched proof, changed source revision, failed launch, interruption,
 fresh identities and no claim or receipt mutations.
+
+* Continue independent jobs after a verified timeout
+
+An owned persistent JVM worker with an initially verified clean Git revision
+can now publish a terminal :timed-out job receipt after a typed run response
+timeout, successful immutable timeout observation publication, and matching
+forced termination evidence. Duration includes diagnostic capture and teardown.
+An injected test session, a non-Git or initially dirty workspace, cancellation,
+an unverified teardown, or a generic transport failure does not authorize
+this recovery path. The timed-out job is never retried or reclaimed.
+
+A terminal timeout blocks dependents under the existing receipt rules.
+The worker retains its old identity for blocked receipts and does not need
+a new JVM to record them. Only when it atomically claims another executable
+job does it admit a replacement. The claim prevents a race that would create
+unused replacement session logs; no execution or start record occurs before
+replacement admission. Failed replacement admission leaves that new claim
+unresolved and fails the worker. Successful replacement uses its new worker
+identity and environment for the next job and all subsequent receipts.
+Final teardown operates on the currently owned handle, not the initial JVM.
+
+This is worker-level continuation; coordinator-wide recovery and shutdown
+integration still need their own regression coverage. The old fatal behavior
+remains for ambiguous infrastructure failures. Git cleanliness is checked
+again at replacement, and ignored project artifacts may remain. A failure
+to establish the initial Git baseline disables recovery rather than changing
+the initial admission contract.
 
 * Regression checks
 

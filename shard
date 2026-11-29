@@ -366,8 +366,8 @@
       (finally (Files/deleteIfExists tmp)))))
 
 (defn- publish-job-timeout! [run manifest job worker-id start elapsed-ms data]
-  ;; A confirmed response deadline is evidence, not a terminal job receipt.
-  ;; Preserve the original fatal worker/poisoned-session path.
+  ;; A confirmed response deadline is evidence, not itself a terminal receipt.
+  ;; Only verified owned teardown can authorize the separate terminal result.
   (let [dir (.toPath (io/file run "claims" (:id job)))
         tmp (.resolve dir (str ".timeout." (UUID/randomUUID) ".tmp"))
         dest (.resolve dir "timeout.edn")]
@@ -821,33 +821,56 @@
 (defn- runtime-execution [manifest runtime]
   (get-in manifest [:runtimes runtime :execution] :subprocess))
 
-(defn- execute-with-timeout-evidence! [run manifest job session logfile worker-id start]
+(defn- verified-forced-termination? [session worker-id]
+  (let [proof (jvm-session/termination-evidence session)]
+    (and (true? (:admitted? session))
+         (= :poisoned @(:phase session))
+         (= worker-id (get-in session [:identity :worker-id]))
+         (= :verified (:status proof))
+         (= :forced (:mode proof))
+         (= :admitted-process-group (:scope proof))
+         (= (:identity session)
+            (select-keys proof [:session-id :worker-id :runtime-fingerprint]))
+         (integer? (:process-group proof))
+         (pos? (:process-group proof))
+         (= (:process-group session) (:process-group proof) (:pid proof)))))
+
+(defn- execute-with-timeout-evidence! [run manifest job session logfile worker-id start recover?]
   (let [dispatch-ns (System/nanoTime)]
     (try
       (persistent-execution! job session logfile)
       (catch clojure.lang.ExceptionInfo e
         (let [data (ex-data e)]
-          (when (and (not @worker-interrupted?)
-                     (= :response-timeout (:shard.runtime.jvm-session/reason data))
-                     (= :run (:type data))
-                     (integer? (:seq data)) (pos? (:seq data)))
-            ;; run! rethrows this exception only after poisoning and teardown
-            ;; have returned. Evidence publication must not hide that exception.
-            (try
-              (publish-job-timeout! run manifest job worker-id start
-                                    (long (/ (- (System/nanoTime) dispatch-ns) 1000000))
-                                    data)
-              (catch Exception publication-error
-                (.addSuppressed e publication-error)
-                (binding [*out* *err*]
-                  (println "SHARD TIMEOUT EVIDENCE ERROR"
-                           (:id job) (.getMessage publication-error))))))
-          (throw e))))))
+          (if (and (not @worker-interrupted?)
+                   (= :response-timeout (:shard.runtime.jvm-session/reason data))
+                   (= :run (:type data))
+                   (integer? (:seq data)) (pos? (:seq data)))
+            (let [elapsed (long (/ (- (System/nanoTime) dispatch-ns) 1000000))]
+              ;; If evidence cannot be published, fail closed; never publish a
+              ;; terminal timeout receipt or resume on incomplete evidence.
+              (try
+                (publish-job-timeout! run manifest job worker-id start elapsed data)
+                (catch Exception publication-error
+                  (.addSuppressed e publication-error)
+                  (throw e)))
+              (if (and recover? (identical? session @active-jvm-session)
+                       (verified-forced-termination? session worker-id)
+                       (<= (:timeout-ms job) elapsed)
+                       (not @worker-interrupted?))
+                (do (spit logfile (str "Persistent JVM response timeout: " (:timeout-ms job)
+                                       " ms deadline; " elapsed " ms elapsed including teardown.\n"
+                                       "Verified forced termination; raw diagnostics belong to session "
+                                       worker-id ".\n"))
+                    {:status :timed-out :exit-code nil :duration-ms elapsed})
+                (throw e)))
+            (throw e)))))))
 
 (defn- run-claimed-job!
   ([run manifest workspace worker-env worker-id job blocked-reason]
    (run-claimed-job! run manifest workspace worker-env worker-id job blocked-reason nil))
   ([run manifest workspace worker-env worker-id job blocked-reason session]
+   (run-claimed-job! run manifest workspace worker-env worker-id job blocked-reason session false))
+  ([run manifest workspace worker-env worker-id job blocked-reason session recover?]
   (let [id (:id job)
         logfile (io/file run "logs" (str id ".log"))
         start (Instant/now)
@@ -872,7 +895,7 @@
                                  "Persistent JVM session not admitted; no subprocess fallback"
                                  {:job id})
                        (execute-with-timeout-evidence!
-                         run manifest job session logfile worker-id start))))]
+                         run manifest job session logfile worker-id start recover?))))]
     ;; A test terminated by the worker's signal handler is NOT an ordinary
     ;; failed/passed test. Leave its claim incomplete for manual recovery.
     (require! (not @worker-interrupted?)
@@ -885,7 +908,8 @@
                              :completed-at (str (Instant/now))
                              :log (str "logs/" id ".log")}))
     (println "SHARD JOB" id (name (:status result)))
-    (flush))))
+    (flush)
+    (:status result))))
 
 (declare schedule-for-worker!)
 
@@ -1113,16 +1137,8 @@
                    (= :poisoned @(:phase previous))
                    (= worker-id (get-in previous [:identity :worker-id])))
               "Replacement requires the owned poisoned JVM session")
-    (let [proof (jvm-session/termination-evidence previous)]
-      (require! (and (= :verified (:status proof))
-                     (= :forced (:mode proof))
-                     (= :admitted-process-group (:scope proof))
-                     (= (:identity previous)
-                        (select-keys proof [:session-id :worker-id :runtime-fingerprint]))
-                     (integer? (:process-group proof))
-                     (pos? (:process-group proof))
-                     (= (:process-group previous) (:process-group proof) (:pid proof)))
-                "Replacement requires verified admitted JVM termination"))
+    (require! (verified-forced-termination? previous worker-id)
+              "Replacement requires verified admitted JVM termination")
     ;; Reuse the exclusively owned clone, not its previous private home,
     ;; cache or temp trees. Do not reset, delete or repair application files.
     (require! (and (string? expected-head)
@@ -1207,14 +1223,25 @@
          by-id (into {} (map (juxt :id identity) allowed))
          matching (if preferred (mapv by-id preferred) allowed)
          owned? (and (= :persistent-jvm execution) (nil? injected-session))
+         ;; Standalone non-Git workers remain supported, but cannot recover
+         ;; using the Git-bound replacement admission contract.
+         expected-head (when owned?
+                         (try (source-revision! workspace)
+                              (catch Exception _ nil)))
          session (if owned?
-                   (start-admitted-jvm-session! run workspace manifest runtime
-                                                worker-env worker-id)
+                   (locking active-jvm-session
+                     (require! (not @worker-interrupted?)
+                               "Worker interrupted before initial admission")
+                     (let [s (start-admitted-jvm-session! run workspace manifest runtime
+                                                          worker-env worker-id)]
+                       (reset! active-jvm-session s)
+                       s))
                    injected-session)]
      ;; A successful handshake and positive native admission MUST precede
      ;; the first atomic claim. The test-injection arity never reaches CLI.
-     (when owned? (reset! active-jvm-session session))
      (try
+        (require! (not @worker-interrupted?)
+                  "Worker interrupted during initial admission")
         (println "SHARD WORKER" worker-id "runtime" runtime "jobs" (count matching))
         ;; Timestamp the admitted worker's CLAIM LOOP, not its ZFS queue or
         ;; JVM startup. The matching end marker is written before JVM teardown.
@@ -1222,7 +1249,9 @@
         ;; authoritative for ownership and job timing.
         (println "SHARD WORKER LOOP START" worker-id (str (Instant/now)))
         (flush)
-        (loop [idle-start (System/currentTimeMillis)]
+        (loop [idle-start (System/currentTimeMillis)
+               current {:session session :worker-id worker-id :worker-env worker-env}
+               needs-replacement? false]
       (let [results (read-results! run manifest)
             outstanding (filterv #(not (contains? results (:id %))) matching)
             unclaimed (filterv #(not (.exists (io/file run "claims" (:id %))))
@@ -1243,10 +1272,23 @@
 
           decision
           (let [[job blocked-reason] decision]
+            (require! (not @worker-interrupted?) "Worker interrupted before claim")
             (if (atomic-claim! run (:id job))
-              (do (run-claimed-job! run manifest workspace worker-env worker-id job blocked-reason session)
-                  (recur (System/currentTimeMillis)))
-              (recur idle-start)))
+              (let [replace? (and needs-replacement? (not blocked-reason))
+                    next (if replace?
+                           (replace-owned-jvm-session!
+                             run workspace manifest runtime (:session current)
+                             (:worker-id current) expected-head)
+                           current)
+                    status (run-claimed-job! run manifest workspace
+                                             (:worker-env next) (:worker-id next)
+                                             job blocked-reason (:session next)
+                                             (and owned? (some? expected-head)))]
+                (recur (System/currentTimeMillis) next
+                       (and owned?
+                            (or (= :timed-out status)
+                                (and needs-replacement? (not replace?))))))
+              (recur idle-start current needs-replacement?)))
 
           ;; Every unfinished compatible job already has an owner. There is
           ;; nothing left for THIS worker to claim, even when some owners have
@@ -1262,7 +1304,7 @@
           ;; job. An overdue/abandoned claim does not extend this wait forever.
           (or (< (- now idle-start) max-idle)
               (fresh-inflight-claim? run manifest results now))
-          (do (Thread/sleep 100) (recur idle-start))
+          (do (Thread/sleep 100) (recur idle-start current needs-replacement?))
 
           :else
           (do (println "SHARD WORKER IDLE" worker-id
@@ -1275,8 +1317,10 @@
          (when owned?
            ;; Retain the handle if teardown fails. An interruption hook can
            ;; then retry the abort; never discard an unsafe live session.
-           (close-owned-jvm-session! session)
-           (reset! active-jvm-session nil)))))))
+           (locking active-jvm-session
+             (when-let [current @active-jvm-session]
+               (close-owned-jvm-session! current)
+               (reset! active-jvm-session nil)))))))))
 ;; Reporting reads only completed, immutable results. It never claims jobs,
 ;; releases claims, retries work, or mutates an active run.
 (def ^:private result-keys
@@ -1434,7 +1478,9 @@
                              (integer? (:seq record)) (pos? (:seq record))
                              (integer? (:elapsed-ms record))
                              (<= (:timeout-ms record) (:elapsed-ms record))
-                             (or (nil? result) (= :timed-out (:status result))))
+                             (or (nil? result)
+                                 (and (= :timed-out (:status result))
+                                      (= (:elapsed-ms record) (:duration-ms result)))))
                         "Invalid job-timeout evidence" {:id id})
               (require! (not (.isBefore (parse-instant! (:observed-at record) :observed-at id)
                                         (parse-instant! (:started-at start) :started-at id)))

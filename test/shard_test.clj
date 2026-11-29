@@ -3833,6 +3833,107 @@ sys.exit(2)")
               (reset! active nil)
               (reset! interrupted false))))))))
 
+(deftest owned-worker-recovers-confirmed-timeout-without-retrying-claim
+  (doseq [mode [:continue :last-job :refused-replacement :unverified]]
+    (with-fixture
+      (fn [fx]
+        (let [embedded (persistent-shard-namespace!)
+              ns (-> (:worker embedded) meta :ns)
+              vars (owned-session-vars embedded)
+              source-revision (ns-resolve ns 'source-revision!)
+              active @(:active vars)
+              launches (atom [])
+              dispatched (atom [])
+              closed (atom [])
+              jobs (cond-> [(persistent-job "a-hung" "shard.hung-test" [] 1)
+                            (persistent-job "b-dependent" "shard.blocked-test" ["a-hung"] 1000)]
+                     (not= mode :last-job)
+                     (conj (persistent-job "c-independent" "shard.independent-test")))]
+          (enumerate-persistent! fx (owned-persistent-runtime! fx) jobs)
+          (try
+            (let [outcome
+                  (try
+                    (with-redefs-fn
+                      {(:preflight embedded) (fn [_] true)
+                       source-revision (fn [_] (apply str (repeat 40 "a")))
+                       (:start vars)
+                       (fn [opts]
+                         (let [n (inc (count @launches))
+                               identity {:worker-id (:worker-id opts)
+                                         :session-id (str "session-" n)
+                                         :runtime-fingerprint (:runtime-fingerprint opts)}]
+                           (swap! launches conj opts)
+                           (when (and (= n 2) (= mode :refused-replacement))
+                             (throw (ex-info "Replacement refused" {})))
+                           {:identity identity :admitted? true
+                            :process-group (+ 12300 n)
+                            :phase (atom :active) :termination (atom nil)}))
+                       (:run vars)
+                       (fn [session id _ _]
+                         (swap! dispatched conj [id (get-in session [:identity :worker-id])])
+                         (if (= id "a-hung")
+                           (do
+                             (Thread/sleep 10)
+                             (reset! (:phase session) :poisoned)
+                             (when-not (= mode :unverified)
+                               (reset! (:termination session)
+                                       (merge (:identity session)
+                                              {:status :verified :mode :forced
+                                               :scope :admitted-process-group
+                                               :pid (:process-group session)
+                                               :process-group (:process-group session)})))
+                             (throw (ex-info "Confirmed response deadline"
+                                             {:shard.runtime.jvm-session/reason :response-timeout
+                                              :type :run :seq 1})))
+                           {:type :result :status :passed}))
+                       (:stop vars)
+                       (fn [session]
+                         (swap! closed conj [:stop (get-in session [:identity :worker-id])])
+                         (reset! (:phase session) :stopped))
+                       (:abort vars)
+                       (fn [session]
+                         (swap! closed conj [:abort (get-in session [:identity :worker-id])]))}
+                      (fn []
+                        ((:worker embedded) (str (:run fx)) (str (:workspace fx))
+                         "jvm" 0 nil)))
+                    :finished
+                    (catch Exception _ :threw))
+                  old-id (:worker-id (first @launches))
+                  next-id (:worker-id (second @launches))
+                  receipts (into {} (map (juxt :id identity) (vals (results fx))))
+                  r (:edn (report fx))]
+              (is (= (if (#{:unverified :refused-replacement} mode) :threw :finished)
+                     outcome) (str mode))
+              (is (= (if (#{:continue :refused-replacement} mode) 2 1)
+                     (count @launches)))
+              (is (= (if (= mode :continue)
+                       [["a-hung" old-id] ["c-independent" next-id]]
+                       [["a-hung" old-id]])
+                     @dispatched))
+              (is (= (if (= mode :continue)
+                       [[:stop next-id]]
+                       [[:abort old-id]])
+                     @closed))
+              (if (= mode :unverified)
+                (do (is (empty? receipts))
+                    (is (= :incomplete (:overall r))))
+                (do
+                  (is (= :timed-out (get-in receipts ["a-hung" :status])))
+                  (is (= old-id (get-in receipts ["a-hung" :worker-id])))
+                  (is (= :blocked (get-in receipts ["b-dependent" :status])))
+                  (is (= ["a-hung"] (get-in receipts ["b-dependent" :blocked-by])))
+                  (is (= (if (= mode :refused-replacement) :incomplete :fail)
+                         (:overall r)))
+                  (when (= mode :continue)
+                    (is (= :passed (get-in receipts ["c-independent" :status])))
+                    (is (= next-id (get-in receipts ["c-independent" :worker-id])))
+                    (is (not= old-id next-id)))
+                  (when (= mode :refused-replacement)
+                    (is (contains? (claimed-ids fx) "c-independent"))
+                    (is (nil? (get receipts "c-independent"))))))
+              (is (nil? @active)))
+            (finally (reset! active nil))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
