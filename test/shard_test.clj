@@ -4828,7 +4828,7 @@ sys.exit(2)")
         prior-script (System/getProperty "babashka.file")
         worker (atom nil)
         complete? (atom false)
-        log (file (:base fx) "acceptance-worker.log")]
+        log (file (:run fx) "worker-1.log")]
     (try
       (System/setProperty "babashka.file" (:shard fx))
       (when native
@@ -4846,48 +4846,40 @@ sys.exit(2)")
               n (-> (:worker embedded) meta :ns)
               manifest (bind-adaptive-fixture! fx embedded mode)
               run (:run fx)
-              notice! (ns-resolve n 'read-live-soft-notice!)
-              current? (ns-resolve n 'current-soft-dispatch?)
-              publish! (ns-resolve n 'publish-bound-abort!)
+              execute! (ns-resolve n 'execute-workers!)
+              start-worker! (ns-resolve n 'start-worker!)
+              real-start @start-worker!
+              script-command! (ns-resolve n 'script-command!)
               verify-groups! (ns-resolve n 'assert-no-running-sessions!)
               live-group? (ns-resolve n 'live-in-group?)
               observation (ns-resolve n 'duration-observation)
-              create-broker (requiring-resolve 'shard.prompt-broker/create)
-              poll! (requiring-resolve 'shard.prompt-broker/poll!)
-              advance! (requiring-resolve 'shard.prompt-broker/advance!)
-              close! (requiring-resolve 'shard.prompt-broker/close!)
-              broker (create-broker (get-in manifest [:timeout-policy :jobs]))
               events (atom [])
-              requests (atom [])
-              builder (ProcessBuilder. ^java.util.List
-                                       [(:bb fx) (:shard fx) "worker" (str run)
-                                        (str (:workspace fx)) "jvm" "1000"])]
-          (.directory builder (:workspace fx))
-          (.put (.environment builder) "PATH"
-                (str (:bin fx) java.io.File/pathSeparator (System/getenv "PATH")))
-          (.redirectErrorStream builder true)
-          (.redirectOutput builder (ProcessBuilder$Redirect/to log))
-          (reset! worker (.start builder))
-          (try
-            (let [deadline (+ (System/nanoTime) 90000000000)]
-              ;; Real coordinator broker, crossing validation and request
-              ;; publication; only terminal input is injected. The public
-              ;; CLI feature gate is NOT bypassed in the installed script.
-              (loop []
-                (when (.isAlive ^Process @worker)
-                  (when (>= (System/nanoTime) deadline)
-                    (throw (ex-info "Adaptive worker acceptance deadline" {:run (str run)})))
-                  (let [now (System/nanoTime)]
-                    (when-let [intent (advance! broker now
-                                                (poll! broker now #(notice! run manifest %))
-                                                #(current? run manifest %)
-                                                (constantly "y") true
-                                                #(swap! events conj %))]
-                      (swap! requests conj (publish! run manifest intent))))
-                  (Thread/sleep 25)
-                  (recur))))
-            (finally (close! broker)))
-          (let [exit (.exitValue ^Process @worker)
+              ;; Real worker CLI and start-worker!, with the fixture's PATH.
+              ;; The shell only sets PATH then execs the normal command.
+              command ["env" (str "PATH=" (:bin fx) java.io.File/pathSeparator
+                                  (System/getenv "PATH"))
+                       (:bb fx) (:shard fx)]
+              ids (mapv :id (:jobs manifest))
+              estimated (zipmap ids (repeat 1000))]
+          (spit (file run "schedule.edn")
+                (pr-str {:format :shard/schedule :version 1
+                         :inventory-sha256 (:inventory-sha256 manifest)
+                         :worker-count 1 :runtimes [:jvm]
+                         :queues [ids] :estimated-ms estimated}))
+          (let [outcomes
+                (with-redefs-fn
+                  {script-command! (constantly command)
+                   start-worker! (fn [& args]
+                                   (let [child (apply real-start args)]
+                                     (reset! worker (:process child))
+                                     child))}
+                  (fn []
+                    (execute! run [{:mountpoint (str (:workspace fx))}]
+                              manifest nil
+                              {:intervention-ready? true
+                               :reader-factory (fn [] (constantly "y"))
+                               :emit! #(swap! events conj %)})))
+                exit (.exitValue ^Process @worker)
                 receipts (into {} (map (juxt :id identity)) (vals (results fx)))
                 result (report fx)
                 report-data (:edn result)
@@ -4902,7 +4894,9 @@ sys.exit(2)")
                 expected-statuses {"a-hung" :aborted "b-dependent" :blocked
                                    "c-independent" :passed}]
             (is (= 0 exit) (slurp log))
-            (is (= [:published] (mapv :status @requests)))
+            (is (= 1 (count outcomes)))
+            (is (exists? (file run "claims" "a-hung" "abort-request.edn")))
+            (is (= 1 (count (filter #(= :abort-intent (:kind %)) @events))))
             (is (= 1 (count (filter #(= :prompt (:kind %)) @events))))
             (is (= expected-statuses (into {} (map (fn [[id r]] [id (:status r)])) receipts)))
             (is (= #{"a-hung" "b-dependent" "c-independent"} (claimed-ids fx)))

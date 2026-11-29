@@ -877,3 +877,24 @@ review environment (bb unavailable). The fixture deliberately tests
 terminal/broker behavior, not the full production CLI-to-worker path.
 Do not open the public gate until actual execution and integration
 evidence is available. No changes to Gesso.
+
+* Adaptive timeout project — revision 15: real coordinator acceptance
+
+The worker-path acceptance fixture now runs the actual execute-workers!
+coordinator, rather than a second test implementation of the polling
+loop. A private arity accepts a reader factory, readiness and event
+sink; the existing four-argument production entry still explicitly
+disables intervention. No command-line option or environment variable
+bypasses that gate. The test publishes a valid one-worker schedule and
+uses the production worker launcher, substituting only the fixture PATH
+and operator input. The coordinator owns process exits, publication of
+requests, shutdown hooks and session verification. The same test covers
+native replacement in opt-in mode. The previous 90-second test-local
+poll deadline is replaced by the actual coordinator and its bounded job,
+admission and worker supervision paths; run the suite under an external
+test deadline if required. No ZFS cleanup or real terminal is claimed
+by this fixture. The existing terminal probe covers that separate seam.
+
+Static delimiter validation only; Babashka remains unavailable. Native
+acceptance and reset during intervention are still outstanding; public
+enablement is not claimed. No Gesso changes.

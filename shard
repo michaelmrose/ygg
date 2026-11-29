@@ -3446,7 +3446,14 @@
     (println line))
   (flush))
 
-(defn- execute-workers! [run clones manifest admitted-head]
+(defn- execute-workers!
+  ([run clones manifest admitted-head]
+   (execute-workers! run clones manifest admitted-head
+                     {:intervention-ready? false
+                      :reader-factory prompt-broker/console-reader
+                      :emit! emit-prompt-event!}))
+  ([run clones manifest admitted-head
+    {:keys [intervention-ready? reader-factory emit!]}]
   (let [;; Exactly one concurrently running worker per writable clone.
         ;; A clone may be reused serially after the previous runtime's
         ;; receipts and process-group termination have been verified.
@@ -3461,7 +3468,7 @@
                  (prompt-broker/create policies))
         ;; No stdin reader is invoked before the complete abort path is
         ;; enabled. Detect the actual console, not piped standard input.
-        reader (when broker (prompt-broker/console-reader))
+        reader (when broker (reader-factory))
         launch! (fn [workspace runtime index phase]
                   ;; Publish the child under the same lock as shutdown's
                   ;; snapshot. No handoff may slip past cancellation.
@@ -3509,7 +3516,7 @@
                                                (prompt-broker/poll!
                                                 broker now #(read-live-soft-notice! run manifest %))
                                                #(current-soft-dispatch? run manifest %)
-                                               reader false emit-prompt-event!)]
+                                               reader intervention-ready? emit!)]
                               (let [result (publish-coordinator-intent!
                                             started interrupted?
                                             #(publish-bound-abort! run manifest %) intent)]
@@ -3595,7 +3602,7 @@
         (try (assert-no-running-sessions! run manifest)
              (catch Exception ex
                (binding [*out* *err*]
-                 (println "SHARD UNSAFE TO CLEAN:" (.getMessage ex)))))))))
+                 (println "SHARD UNSAFE TO CLEAN:" (.getMessage ex))))))))))
 
 (defn- parse-run-options! [argv]
   (loop [args (vec argv) n nil scope nil path nil namespace nil timeout-opts {}]
