@@ -359,9 +359,13 @@ signals are deferred while supervisors are alive, up to a 35-second
 grace period; each descendant receives its own eight-second TERM grace.
 Reset has a 60-second overall bound and refuses unexplained processes
 whose readable working directory is inside a worker clone. It never
-signals such unknown processes. The coordinator allows up to 35 seconds
-for each worker shutdown before escalating. These are conservative
-bounds, not proof that arbitrary processes cannot access a clone; existing
+signals such unknown processes. The coordinator sends TERM to all workers before waiting, shares one
+35-second monotonic grace deadline among them, and sends forced termination
+to all survivors before waiting against a single additional three-second
+deadline. This avoids a worker-count multiplier on shutdown latency.
+Surviving wrappers cause an explicit refusal and the triggering error is
+preserved if shutdown itself fails. The deadlines bound process waiting,
+not arbitrary OS calls or proof of descendant termination. Existing
 lock, dataset and non-forced unmount checks remain mandatory.
 
 Regression coverage checks cancellation of a live JVM command with a
@@ -397,6 +401,18 @@ retroactively from log text. Initial scheduling of a previously unresolved
 hang may still be late until a confirmed timeout has been recorded. A dirty
 or non-Git clone, unverified termination or refused admission disables
 continuation. No claim stealing or automatic test retry is implemented.
+
+* Bounded coordinator shutdown
+
+The post-plan review identified a serial wait in coordinator shutdown:
+although TERM was delivered to all workers together, each unresponsive
+worker could consume a separate 35-second wait. Six such workers could
+therefore delay escalation by more than three minutes. Shared monotonic
+deadlines now bound the graceful and forced wait phases independently of
+worker count. The regression uses three real TERM-resistant child
+processes and observes the actual shared deadlines rather than requiring
+a fragile exact wall-clock duration. This supplements, but does not
+replace, native JVM and ZFS acceptance.
 
 * Regression checks
 

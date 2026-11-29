@@ -2867,15 +2867,34 @@
      {:index index :runtime runtime :phase phase :workspace workspace
       :log log :process (.start b)})))
 
-(defn- terminate-workers! [workers]
-  ;; SIGTERM gives each worker's shutdown hook time to kill its own detached
-  ;; test session. SIGKILL is only used if a worker does not stop gracefully.
-  (doseq [{:keys [^Process process]} workers]
-    (when (.isAlive process) (.destroy process)))
-  (doseq [{:keys [^Process process]} workers]
-    (when-not (.waitFor process 35 TimeUnit/SECONDS)
-      (.destroyForcibly process)
-      (.waitFor process 3 TimeUnit/SECONDS))))
+(defn- wait-worker-until! [^Process process deadline]
+  ;; All workers in a phase share a monotonic deadline. A slow earlier
+  ;; worker cannot extend the shutdown grace of every later worker.
+  (or (not (.isAlive process))
+      (.waitFor process (long (max 0 (- deadline (System/nanoTime))))
+                TimeUnit/NANOSECONDS)))
+
+(defn- terminate-workers!
+  ([workers] (terminate-workers! workers 35000 3000))
+  ([workers graceful-ms forced-ms]
+   ;; Request orderly shutdown of every worker before waiting for any.
+   ;; These are worker-wrapper bounds; detached descendants still require
+   ;; the separate session and clone verification checks.
+   (doseq [{:keys [^Process process]} workers]
+     (when (.isAlive process) (.destroy process)))
+   (let [deadline (+ (System/nanoTime) (* 1000000 graceful-ms))]
+     (doseq [{:keys [process]} workers]
+       (wait-worker-until! process deadline)))
+   (let [survivors (filterv #(.isAlive ^Process (:process %)) workers)]
+     (doseq [{:keys [^Process process]} survivors]
+       (.destroyForcibly process))
+     (let [deadline (+ (System/nanoTime) (* 1000000 forced-ms))]
+       (doseq [{:keys [process]} survivors]
+         (wait-worker-until! process deadline)))
+     (let [remaining (filterv #(.isAlive ^Process (:process %)) survivors)]
+       (require! (empty? remaining)
+                 "Could not verify worker termination; clones retained"
+                 {:workers (mapv #(select-keys % [:index :runtime :phase]) remaining)})))))
 
 (defn- runtime-work-fully-claimed? [run manifest results runtime]
   ;; A finished worker may leave this runtime once every outstanding job has
@@ -3031,7 +3050,12 @@
                       (recur next-active (into exits outcomes)
                              next-phases next-retired)))))))
           (catch Throwable ex
-            (terminate-workers! @started)
+            (try
+              (terminate-workers! @started)
+              (catch Throwable teardown
+                (when-not (identical? ex teardown)
+                  (.addSuppressed teardown ex))
+                (throw teardown)))
             (throw ex))))
       (fn []
         (reset! interrupted? true)

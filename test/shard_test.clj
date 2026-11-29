@@ -4207,6 +4207,46 @@ sys.exit(2)")
         (is (thrown? Exception (scan run #{"a"}))
             "An existing non-regular temporary entry remains invalid")))))
 
+(deftest coordinator-shutdown-shares-one-grace-deadline-across-workers
+  (let [embedded (persistent-shard-namespace!)
+        ns (-> (:worker embedded) meta :ns)
+        terminate (ns-resolve ns 'terminate-workers!)
+        wait-until (ns-resolve ns 'wait-worker-until!)
+        real-wait @wait-until
+        children (atom [])
+        waits (atom [])]
+    (try
+      ;; Real TERM-resistant children; readiness establishes the handler
+      ;; before any signal. No ZFS, JVM runtime or sandbox is needed.
+      (dotimes [i 3]
+        (let [argv ["python3" "-c"
+                    "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); time.sleep(60)"]
+              process (.start (ProcessBuilder. ^java.util.List argv))]
+          (swap! children conj {:index (inc i) :runtime :jvm :phase 0 :process process})
+          (with-open [reader (io/reader (.getInputStream process))]
+            (is (= "ready" (.readLine reader))))))
+      (with-redefs-fn
+        {wait-until (fn [process deadline]
+                      (let [result (real-wait process deadline)]
+                        (swap! waits conj {:process process :deadline deadline :exited? result})
+                        result))}
+        (fn [] (terminate @children 150 3000)))
+      (is (= 6 (count @waits)))
+      (let [[grace forced] (split-at 3 @waits)]
+        (is (= 1 (count (distinct (map :deadline grace))))
+            "All workers receive the same graceful shutdown deadline")
+        (is (= 1 (count (distinct (map :deadline forced))))
+            "All surviving workers receive the same forced shutdown deadline")
+        (is (< (:deadline (first grace)) (:deadline (first forced))))
+        (is (every? (comp not :exited?) grace))
+        (is (every? :exited? forced)))
+      (is (every? #(not (.isAlive ^Process (:process %))) @children))
+      (finally
+        (doseq [{:keys [^Process process]} @children]
+          (when (.isAlive process)
+            (.destroyForcibly process)
+            (.waitFor process 5 TimeUnit/SECONDS)))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
