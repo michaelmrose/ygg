@@ -239,6 +239,19 @@
         (is (= ["b-fail"] (get-in outcomes ["c-block" :blocked-by])))
         (is (= :timed-out (get-in outcomes ["d-timeout" :status])))
         (is (= :passed (get-in outcomes ["e-after" :status])))
+        (doseq [id ["a-pass" "b-fail" "d-timeout" "e-after"]]
+          (let [start (edn/read-string
+                        (slurp (file (:run fx) "claims" id "start.edn")))
+                result (outcomes id)
+                entry (some #(when (= id (:id %)) %)
+                            (get-in report-result [:edn :jobs]))]
+            (is (= :shard/job-start (:format start)))
+            (is (= id (:id start)))
+            (is (= (select-keys result [:worker-id :started-at])
+                   (select-keys start [:worker-id :started-at])))
+            (is (= (select-keys start [:started-at :worker-id :timeout-ms])
+                   (:start-evidence entry)))))
+        (is (not (exists? (file (:run fx) "claims" "c-block" "start.edn"))))
         (is (= {"a-pass" :completed
                 "b-fail" :completed
                 "c-block" :blocked
@@ -374,6 +387,37 @@
         (is (= :not-started (get-in entries ["ready" :execution-outcome])))
         (is (not (contains? (entries "claimed") :duration-ms)))
         (is (= 0 (get-in r [:edn :counts :timed-out])))))))
+
+(deftest durable-start-evidence-does-not-imply-completion
+  (with-fixture
+    (fn [fx]
+      (enumerate! fx [(assoc (job "started" ["true"]) :timeout-ms 100)
+                      (job "claimed-only" ["true"])])
+      (let [run (:run fx)
+            claim (file run "claims" "started")
+            f (file claim "start.edn")
+            start {:format :shard/job-start :version 1
+                   :inventory-sha256 (:inventory-sha256 (read-manifest fx))
+                   :id "started" :runtime :jvm :worker-id "worker-a"
+                   :started-at "2026-10-28T00:00:00Z" :timeout-ms 100}]
+        (is (.mkdir claim))
+        (is (.mkdir (file run "claims" "claimed-only")))
+        (spit f (pr-str start))
+        (let [r (report fx)
+              entries (into {} (map (juxt :id identity)) (get-in r [:edn :jobs]))]
+          (is (= :incomplete (get-in r [:edn :overall])))
+          (is (= :unresolved (get-in entries ["started" :execution-outcome])))
+          (is (= (select-keys start [:started-at :worker-id :timeout-ms])
+                 (get-in entries ["started" :start-evidence])))
+          (is (not (contains? (entries "claimed-only") :start-evidence)))
+          (is (not (contains? (entries "started") :duration-ms))))
+        (doseq [invalid [(assoc start :timeout-ms 999)
+                         (assoc start :id "claimed-only")
+                         (assoc start :started-at "not-a-timestamp")]]
+          (spit f (pr-str invalid))
+          (let [r (report fx)]
+            (is (not= 0 (:exit r)))
+            (is (nil? (:edn r)))))))))
 
 (deftest reporter-rejects-tampered-results-and-unsafe-artifacts
   (doseq [[label mutation]

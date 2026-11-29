@@ -73,6 +73,23 @@ unresolved nor a not-started entry supplies an elapsed duration. Subsequent
 revisions will add durable start/timeout evidence and use it in scheduling;
 this revision does not change execution or recover poisoned JVM sessions.
 
+* Durable dispatch evidence
+
+Before dispatching an executable job, its claim owner publishes
+claims/JOB/start.edn as an immutable, atomically linked EDN record.
+The record binds the job, runtime, worker, inventory fingerprint, UTC
+dispatch timestamp and declared timeout. Blocked jobs receive no start
+record. Publication must succeed before dispatch; no existing start
+can be overwritten. This survives worker interruption, not necessarily
+a power loss (no explicit disk synchronization is performed).
+
+The report exposes validated :start-evidence on the corresponding job.
+When a terminal receipt exists, the start must agree with its worker and
+timestamp. Legacy receipts without starts remain valid. A start indicates
+dispatch intent, not proof that a subprocess or JVM command actually
+started, timed out or terminated. A start without a terminal receipt
+remains unresolved and supplies no duration sample.
+
 * Regression checks
 
 #+begin_src sh
