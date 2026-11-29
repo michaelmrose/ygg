@@ -191,6 +191,24 @@ execution. A failed prerequisite still blocks its dependents. Rank does not
 change runtime compatibility, allocation, timeout deadlines or claim
 ownership. Safe worker continuation remains subsequent work.
 
+* Representative scheduling regression
+
+A synthetic independent 541-job, six-worker workload uses two incomplete
+historical reports, 540 completed jobs (including an assertion failure),
+one confirmed 30-minute JVM timeout, several multi-minute outliers, and
+hundreds of shorter jobs. The regression runs the actual history estimator,
+allocator, queue optimizer and worker preference reader. It checks complete
+allocation without duplicates, estimated load near the work/worker lower
+bound, deterministic per-stack ordering, and early timeout dispatch.
+
+A deterministic event simulation checks that the timeout is claimed at
+simulated time zero and every job is dispatched once. It compares against
+an intentionally tail-loaded legacy ordering with the same allocation.
+This is a synthetic scheduling test, not a replay of actual Gesso job
+durations or a wall-clock benchmark. It assumes all workers are admitted
+at time zero and that the timeout does not abort execution; actual JVM
+recovery and native sandbox tests are separate.
+
 * Regression checks
 
 #+begin_src sh

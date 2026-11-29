@@ -3520,6 +3520,116 @@ sys.exit(2)")
             (is (= ["z-parent" "m-ordinary"]
                    (mapv second (re-seq #"(?m)^SHARD JOB START (\S+) " (:out r)))))))))))
 
+(defn- simulate-independent-dispatch
+  "Deterministic event simulation of worker preferences and exclusive claims.
+  All jobs are independent, all workers admitted at t=0, and timeouts occupy
+  their estimate but do not abort the simulation. Not a worker recovery test."
+  [preferences estimates]
+  (loop [remaining (set (keys estimates))
+         available (vec (repeat (count preferences) 0))
+         starts {}]
+    (if (empty? remaining)
+      {:starts starts :makespan-ms (apply max available)}
+      (let [worker (first (sort-by (fn [i] [(available i) i])
+                                  (range (count preferences))))
+            id (first (filter remaining (preferences worker)))
+            start (available worker)]
+        (when-not id
+          (throw (ex-info "Fixture has no eligible remaining job" {:worker worker})))
+        (recur (disj remaining id)
+               (update available worker + (estimates id))
+               (assoc starts id start))))))
+
+(deftest scheduling-representative-541-job-timeout-workload
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            history-reader (ns-resolve ns 'recent-run-data)
+            schedule-data (ns-resolve ns 'scheduling-data)
+            worker-specs (ns-resolve ns 'worker-specs)
+            prepare (ns-resolve ns 'prepare-schedule)
+            preference (ns-resolve ns 'schedule-for-worker!)
+            score (ns-resolve ns 'score-queues)
+            valid? (ns-resolve ns 'valid-queues?)
+            hung "hung"
+            ordinary (into {}
+                           (concat [["expensive-0" 932000]
+                                    ["expensive-1" 318000]
+                                    ["expensive-2" 312000]
+                                    ["expensive-3" 310000]
+                                    ["expensive-4" 290000]]
+                                   (for [i (range 535)]
+                                     [(format "ordinary-%03d" i)
+                                      (+ 10000 (mod (* i 7919) 30000))])))
+            estimates (assoc ordinary hung 1800000)
+            jobs (mapv (fn [id] (assoc (job id ["true"]) :timeout-ms 1800000))
+                       (sort (keys estimates)))
+            ;; Synthetic, report-shaped history. Separate disk-backed
+            ;; regressions exercise validation of timeout and result records.
+            completed (mapv (fn [[id ms]]
+                              {:id id :status (if (= id "expensive-2") :failed :passed)
+                               :duration-ms ms})
+                            (sort-by key ordinary))
+            timeout {:id hung :status :claimed-without-result
+                     :execution-outcome :timed-out
+                     :timeout-evidence {:timeout-ms 1800000 :elapsed-ms 1800000}}
+            report {:overall :incomplete :jobs (conj completed timeout)}
+            history [{:report report} {:report report}]
+            clones (mapv (fn [i] {:mountpoint (str (file (:base fx) (str "clone-" i)))})
+                         (range 6))]
+        (enumerate! fx jobs)
+        (let [manifest (read-manifest fx)
+              data (with-redefs-fn {history-reader (fn [_] history)}
+                     (fn [] (schedule-data (:project fx) (:jobs manifest))))
+              specs (worker-specs clones (:jobs manifest) (:estimated data))
+              schedule (prepare (:project fx) manifest specs data)
+              path (file (:run fx) "schedule.edn")
+              prefs (fn []
+                      (mapv #(preference (:run fx) manifest :jvm %)
+                            (range 1 7)))
+              lower-bound (quot (+ 5 (reduce + (vals estimates))) 6)]
+          (is (= 541 (count jobs)))
+          (is (= estimates (:estimated data)))
+          (is (= {hung 2} (:timeout-priorities data)))
+          (is (= :lpt (:origin schedule)))
+          (is (= 6 (count (:queues schedule))))
+          (is (valid? (:queues schedule) specs (:jobs manifest)))
+          (is (= (first (score (:queues schedule) estimates))
+                 (:estimated-makespan-ms schedule)))
+          (is (<= lower-bound (:estimated-makespan-ms schedule)
+                  (+ lower-bound 40000)))
+          (doseq [queue (:queues schedule)]
+            (is (= queue (vec (sort-by (fn [id]
+                                        [(- (get (:timeout-priorities schedule) id 0))
+                                         (- (estimates id)) id])
+                                      queue)))))
+          (spit path (pr-str schedule))
+          (let [preferred (prefs)
+                modeled (simulate-independent-dispatch preferred estimates)]
+            (is (every? #(= hung (first %)) preferred))
+            (is (every? #(= (frequencies (keys estimates)) (frequencies %))
+                        preferred))
+            (is (= 0 (get-in modeled [:starts hung])))
+            (is (= (set (keys estimates)) (set (keys (:starts modeled)))))
+            (is (<= lower-bound (:makespan-ms modeled)
+                    (+ lower-bound 40000)))
+            ;; A deliberately tail-loaded legacy order uses identical
+            ;; allocations and durations. Only the dispatch preference differs.
+            (let [legacy (-> schedule
+                             (dissoc :timeout-priorities :dependency-priorities)
+                             (update :queues
+                                     (fn [queues]
+                                       (mapv (fn [queue]
+                                               (if (some #{hung} queue)
+                                                 (conj (vec (remove #{hung} queue)) hung)
+                                                 queue))
+                                             queues))))]
+              (spit path (pr-str legacy))
+              (let [old (simulate-independent-dispatch (prefs) estimates)]
+                (is (pos? (get-in old [:starts hung])))
+                (is (= (set (keys estimates)) (set (keys (:starts old)))))))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
