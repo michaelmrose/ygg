@@ -1120,6 +1120,36 @@
     (jvm-session/stop! session)
     (jvm-session/abort! session)))
 
+(defn- publish-idle-session-termination! [run manifest runtime session]
+  ;; A worker can be admitted but lose every claim to its siblings. Its raw
+  ;; logs still belong to a real, orderly terminated session, not a job.
+  (when (and (:admitted? session)
+             (:completed-job-ids session)
+             (empty? @(:completed-job-ids session)))
+    (let [proof (jvm-session/termination-evidence session)
+          worker-id (get-in session [:identity :worker-id])
+          dir (.toPath (io/file run "shard-persistent-runtime" worker-id))]
+      (when (= :orderly (:mode proof))
+        (require! (and (= :verified (:status proof))
+                       (= :admitted-process-group (:scope proof))
+                       (= (:identity session)
+                          (select-keys proof [:session-id :worker-id :runtime-fingerprint]))
+                       (zero? (:exit-code proof))
+                       (Files/isDirectory dir source-no-follow))
+                  "Idle JVM termination evidence is invalid")
+        (let [tmp (.resolve dir (str ".idle." (UUID/randomUUID) ".tmp"))
+              dest (.resolve dir "idle-termination.edn")]
+          (try
+            (spit (.toFile tmp)
+                  (canonical-edn {:format :shard/idle-jvm-termination :version 1
+                                  :inventory-sha256 (:inventory-sha256 manifest)
+                                  :runtime runtime :worker-id worker-id
+                                  :session-id (:session-id proof)
+                                  :runtime-fingerprint (:runtime-fingerprint proof)
+                                  :verified-at (:verified-at proof)}))
+            (Files/createLink dest tmp)
+            (finally (Files/deleteIfExists tmp))))))))
+
 (declare source-revision!)
 
 (defn- replace-owned-jvm-session!
@@ -1324,7 +1354,8 @@
              (when-let [current @active-jvm-session]
                (if @worker-interrupted?
                  (jvm-session/abort! current)
-                 (close-owned-jvm-session! current))
+                 (do (close-owned-jvm-session! current)
+                     (publish-idle-session-termination! run manifest runtime current)))
                (reset! active-jvm-session nil)))))))))
 ;; Reporting reads only completed, immutable results. It never claims jobs,
 ;; releases claims, retries work, or mutates an active run.
@@ -1455,12 +1486,11 @@
                           "Job start disagrees with terminal result" {:id id}))
               [id record])))))
 
-(defn- read-job-timeouts! [run manifest results starts claims]
+(defn- read-job-timeouts! [run manifest results starts timeout-ids]
   (into {}
         (for [{:keys [id runtime]} (:jobs manifest)
-              :when (contains? claims id)
-              :let [f (io/file run "claims" id "timeout.edn")]
-              :when (Files/exists (.toPath f) no-follow)]
+              :when (contains? timeout-ids id)
+              :let [f (io/file run "claims" id "timeout.edn")]]
           (do
             (check-artifact! f false)
             (let [record (read-edn! (slurp f) "job timeout")
@@ -1629,6 +1659,33 @@
                    (sort-by (juxt (comp - :wall-ms) :id))
                    (take 10) vec)}))
 
+(defn- valid-idle-session-termination? [run manifest worker-id]
+  (let [base (io/file run "shard-persistent-runtime")
+        dir (io/file base worker-id)
+        f (io/file dir "idle-termination.edn")]
+    (when (Files/exists (.toPath f) no-follow)
+      (check-artifact! base true)
+      (check-artifact! dir true)
+      (check-artifact! f false)
+      (let [record (read-edn! (slurp f) "idle JVM termination")]
+        (require! (and (map? record)
+                       (= (set (keys record))
+                          #{:format :version :inventory-sha256 :runtime :worker-id
+                            :session-id :runtime-fingerprint :verified-at})
+                       (= :shard/idle-jvm-termination (:format record))
+                       (= 1 (:version record))
+                       (= (:inventory-sha256 manifest) (:inventory-sha256 record))
+                       (= worker-id (:worker-id record))
+                       (contains? (:runtimes manifest) (:runtime record))
+                       (= :persistent-jvm (runtime-execution manifest (:runtime record)))
+                       (string? (:session-id record))
+                       (not (str/blank? (:session-id record)))
+                       (string? (:runtime-fingerprint record))
+                       (re-matches #"[a-f0-9]{64}" (:runtime-fingerprint record)))
+                  "Invalid idle JVM termination evidence" {:worker-id worker-id})
+        (parse-instant! (:verified-at record) :verified-at worker-id)
+        true))))
+
 (defn- report-data!
   ([run-path] (report-data! run-path true))
   ([run-path include-timing?]
@@ -1636,12 +1693,22 @@
         manifest (read-manifest! run)
         jobs (:jobs manifest)
         by-id (into {} (map (juxt :id identity) jobs))
-        artifacts (scan-artifacts! run (set (keys by-id)))
+        ;; Receipts precede the claim/log scan. Snapshot timeout presence
+        ;; before reading starts, so a newly published timeout cannot refer
+        ;; to a start that was absent from the earlier observation.
         results (read-results! run manifest)
+        artifacts (scan-artifacts! run (set (keys by-id)))
+        timeout-ids (into #{} (filter #(Files/exists
+                                        (.toPath (io/file run "claims" % "timeout.edn"))
+                                        no-follow)) (:claims artifacts))
         starts (read-job-starts! run manifest results (:claims artifacts))
-        timeouts (read-job-timeouts! run manifest results starts (:claims artifacts))]
+        timeouts (read-job-timeouts! run manifest results starts timeout-ids)]
     (doseq [[id result] results]
-      (validate-result! by-id results artifacts id result))
+      (validate-result! by-id results artifacts id result)
+      (when (and (= :timed-out (:status result))
+                 (= :persistent-jvm (runtime-execution manifest (:runtime result))))
+        (require! (contains? timeouts id)
+                  "Persistent JVM timeout receipt lacks confirmed timeout evidence" {:id id})))
     ;; Once the inventory is complete, every process-wide JVM diagnostic
     ;; must belong to an admitted persistent-runtime worker represented by
     ;; a real job receipt. An arbitrary jvm-UUID log cannot make a complete
@@ -1655,8 +1722,9 @@
                                 (runtime-execution manifest (:runtime (by-id id))))]
                    (:worker-id result)))]
         (doseq [{:keys [worker-id name]} (:session-logs artifacts)]
-          (require! (contains? persistent-workers worker-id)
-                    "JVM session log has no matching persistent worker receipt"
+          (require! (or (contains? persistent-workers worker-id)
+                        (valid-idle-session-termination? run manifest worker-id))
+                    "JVM session log has no matching persistent worker receipt or idle termination"
                     {:file name :worker-id worker-id}))))
     (let [entries (mapv (fn [{:keys [id gate runtime depends-on]}]
                           (let [result (get results id)

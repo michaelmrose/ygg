@@ -4095,6 +4095,62 @@ sys.exit(2)")
       require-native? (is false "Missing mandatory JVM cancellation fixture classpath")
       :else (println "SKIP persistent-command-cancellation-wakes-long-deadline"))))
 
+(deftest idle-persistent-worker-diagnostics-require-bound-termination-evidence
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            publish-idle (ns-resolve ns 'publish-idle-session-termination!)
+            runtime (persistent-runtime ["clojure" "-M" "-m" "shard.worker.jvm"])
+            id "33333333-3333-4333-8333-333333333333"
+            identity {:worker-id id :session-id "idle-session"
+                      :runtime-fingerprint (apply str (repeat 64 "a"))}
+            session {:identity identity :admitted? true
+                     :completed-job-ids (atom #{})
+                     :termination (atom (merge identity
+                                                {:status :verified :mode :orderly
+                                                 :scope :admitted-process-group
+                                                 :exit-code 0
+                                                 :verified-at "2026-10-28T00:00:01Z"}))}]
+        (enumerate-persistent! fx runtime [(persistent-job "a" "shard.a-test")])
+        (seed-explain-result! fx "a" :passed "other worker completed")
+        (let [run (:run fx)
+              manifest (read-manifest fx)
+              stage (file run "shard-persistent-runtime" id)
+              marker (file stage "idle-termination.edn")]
+          (.mkdirs stage)
+          (spit (file run "logs" (str "jvm-" id ".stdout.log")) "idle diagnostics")
+          (is (nil? (:edn (report fx))) "An unexplained session log is rejected")
+          (publish-idle run manifest :jvm session)
+          (is (= :pass (get-in (report fx) [:edn :overall])))
+          (is (thrown? Exception (publish-idle run manifest :jvm session))
+              "Termination evidence must not be overwritten")
+          (let [original (edn/read-string (slurp marker))]
+            (spit marker (pr-str (assoc original :inventory-sha256 "wrong")))
+            (is (nil? (:edn (report fx))))))))))
+
+(deftest persistent-terminal-timeout-requires-confirmed-observation
+  (with-fixture
+    (fn [fx]
+      (enumerate-persistent! fx
+                             (persistent-runtime ["clojure" "-M" "-m" "shard.worker.jvm"])
+                             [(persistent-job "a" "shard.a-test" [] 1000)])
+      (seed-explain-result! fx "a" :timed-out "missing timeout observation")
+      (is (nil? (:edn (report fx))))
+      (let [run (:run fx)
+            manifest (read-manifest fx)
+            start {:format :shard/job-start :version 1
+                   :inventory-sha256 (:inventory-sha256 manifest)
+                   :id "a" :runtime :jvm :worker-id "report-test-worker"
+                   :started-at "2026-10-28T00:00:00Z" :timeout-ms 1000}
+            timeout (assoc start :format :shard/job-timeout
+                                 :reason :response-timeout :seq 1
+                                 :observed-at "2026-10-28T00:00:01Z"
+                                 :elapsed-ms 1000)]
+        (spit (file run "claims" "a" "start.edn") (pr-str start))
+        (spit (file run "claims" "a" "timeout.edn") (pr-str timeout))
+        (is (= :fail (get-in (report fx) [:edn :overall])))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

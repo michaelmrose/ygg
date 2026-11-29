@@ -312,7 +312,7 @@ identity and environment for the next job and all subsequent receipts.
 Final teardown operates on the currently owned handle, not the initial JVM.
 
 This is worker-level continuation; coordinator handling is described below.
-Shutdown and reset integration still need their own regression coverage. The old fatal behavior
+Shutdown and reset behavior is described below. The old fatal behavior
 remains for ambiguous infrastructure failures. Git cleanliness is checked
 again at replacement, and ignored project artifacts may remain. A failure
 to establish the initial Git baseline disables recovery rather than changing
@@ -368,6 +368,35 @@ Regression coverage checks cancellation of a live JVM command with a
 30-minute deadline, supervisor-first reset ordering, and refusal to
 signal an unexplained clone user. Native sandbox validation remains
 separate.
+
+* Final integration and acceptance
+
+A normal persistent worker may lose every claim to other workers. Its
+session logs are still legitimate. An orderly admitted JVM that executed
+no commands publishes immutable idle-termination evidence under its staged
+worker directory. Reporting accepts otherwise unmatched session logs only
+with inventory-bound evidence of that kind. Unknown logs still fail closed.
+Terminal persistent JVM timeout receipts must have the corresponding
+validated timeout observation with matching duration.
+
+Read-only reporting reads results before scanning claims and logs, and
+snapshots timeout presence before reading job starts. This reduces live
+publication races; it does not make a concurrently changing run directory
+a transactional snapshot. Final reports are reconciled after worker exit.
+
+The implementation sequence is complete; acceptance on the target Linux
+host remains required. In particular, verify a native admitted JVM timeout,
+thread diagnostics, verified teardown and replacement, exact-once receipts,
+blocked dependents, sibling completion, and normal cleanup of a completed
+failed run. Repeat with reset during an active command and during replacement
+admission. Confirm an unrelated repository and unverified clone users are
+not signalled and retained history still informs the next schedule.
+
+Historical runs lacking durable timeout observations do not acquire them
+retroactively from log text. Initial scheduling of a previously unresolved
+hang may still be late until a confirmed timeout has been recorded. A dirty
+or non-Git clone, unverified termination or refused admission disables
+continuation. No claim stealing or automatic test retry is implemented.
 
 * Regression checks
 
