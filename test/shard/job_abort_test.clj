@@ -107,3 +107,33 @@
       (spit (io/file claim "abort-request.edn") (str (pr-str request) " {}"))
       (is (thrown? Exception (abort/read-request! claim)))
       (is (not (.exists (io/file claim "abort-ack.edn")))))))
+
+(deftest reconciled-abort-states-and-conflicts
+  (with-claim
+    (fn [claim]
+      (abort/publish-request! claim intent)
+      (let [reconcile (fn [result timeout? scope pid]
+                        (abort/reconcile! (abort/read-evidence! claim)
+                                          dispatch crossing result timeout? scope pid))
+            passed {:status :passed :duration-ms 8000}
+            aborted {:status :aborted :duration-ms 8000}
+            proof {:status :verified :mode :forced :scope :subprocess-group
+                   :pid 123 :process-group 123 :exit-code 143}]
+        (is (= :requested (:state (reconcile nil false :subprocess-group 123))))
+        (is (= :late-request (:state (reconcile passed false :subprocess-group 123))))
+        (is (thrown? Exception (reconcile aborted false :subprocess-group 123)))
+        (abort/decide! (abort/decision-state) claim dispatch crossing #(sample 6000 nil))
+        (is (= :accepted-unverified (:state (reconcile nil false :subprocess-group 123))))
+        (is (thrown? Exception (reconcile passed false :subprocess-group 123)))
+        (is (thrown? Exception (reconcile nil true :subprocess-group 123)))
+        (abort/publish-termination! claim 8000 proof)
+        (is (= :terminated-without-receipt (:state (reconcile nil false :subprocess-group 123))))
+        (is (= :aborted (:state (reconcile aborted false :subprocess-group 123))))
+        (is (thrown? Exception (reconcile aborted false :subprocess-group 124)))
+        (is (thrown? Exception (reconcile aborted false :admitted-process-group nil)))
+        (is (thrown? Exception (reconcile (assoc aborted :duration-ms 8001)
+                                         false :subprocess-group 123)))
+        (let [f (io/file claim "abort-ack.edn")
+              record (edn/read-string (slurp f))]
+          (spit f (pr-str (assoc record :elapsed-ns 10000000000)))
+          (is (thrown? Exception (reconcile aborted false :subprocess-group 123))))))))

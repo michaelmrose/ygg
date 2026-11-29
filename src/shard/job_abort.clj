@@ -248,3 +248,95 @@
           (<= (quot (:elapsed-ns ack) 1000000) duration-ms)
           (instant? (:verified-at record))
           (group-proof? (:proof record) dispatch)))))
+
+(defn read-evidence!
+  "Read immutable evidence in reverse publication order. Concurrent
+  publication may be absent; child evidence must have earlier parents."
+  [claim]
+  (let [termination (read-artifact! claim "abort-termination.edn")
+        ack (read-artifact! claim "abort-ack.edn")
+        request (read-request! claim)]
+    (when (or termination ack request)
+      {:request request :ack ack :termination termination})))
+
+(defn- valid-ack? [ack request dispatch crossing]
+  (and (map? ack)
+       (= #{:format :version :request :dispatch :decision :outcome
+            :elapsed-ns :completion-ns :decided-at} (set (keys ack)))
+       (= :shard/job-abort-ack (:format ack))
+       (= 1 (:version ack))
+       (valid-request? request)
+       (= request (:request ack))
+       (valid-dispatch? dispatch)
+       (= dispatch (:dispatch ack))
+       (instant? (:decided-at ack))
+       (integer? (:elapsed-ns ack))
+       (<= 0 (:elapsed-ns ack))
+       (or (nil? (:completion-ns ack))
+           (and (integer? (:completion-ns ack))
+                (<= 0 (:completion-ns ack) (:elapsed-ns ack))))
+       (= {:outcome (:outcome ack) :ack (:decision ack)}
+          (choose dispatch crossing request
+                  {:elapsed-ns (:elapsed-ns ack)
+                   :completion-ns (:completion-ns ack)
+                   :interrupted? (= :interrupted (:outcome ack))}))))
+
+(defn reconcile!
+  "Validate a snapshot against independent start, crossing, receipt and
+  execution mode. Subprocess termination must match the recorded session
+  PID. Reconciliation is not a live-process or cleanup authorization."
+  [evidence dispatch crossing result timeout? expected-scope expected-pid]
+  (let [{:keys [request ack termination]} evidence
+        status (:status result)
+        accepted? (= :accepted (:decision ack))]
+    (when-not (and
+                (or (not evidence)
+                    (and (valid-request? request)
+                         (valid-dispatch? dispatch)
+                         (= (:id dispatch) (get-in request [:dispatch :id]))
+                         (or (nil? ack) (valid-ack? ack request dispatch crossing))))
+                (or (nil? termination)
+                    (and accepted?
+                         (= #{:format :version :dispatch :request :ack
+                              :duration-ms :proof :verified-at} (set (keys termination)))
+                         (= :shard/job-abort-termination (:format termination))
+                         (= 1 (:version termination))
+                         (= dispatch (:dispatch termination))
+                         (= request (:request termination))
+                         (= ack (:ack termination))
+                         (integer? (:duration-ms termination))
+                         (<= (quot (:elapsed-ns ack) 1000000) (:duration-ms termination))
+                         (instant? (:verified-at termination))
+                         (group-proof? (:proof termination) dispatch)
+                         (= expected-scope (get-in termination [:proof :scope]))
+                         (or (not= expected-scope :subprocess-group)
+                             (and (integer? expected-pid) (pos? expected-pid)
+                                  (= expected-pid (get-in termination [:proof :pid]))))))
+                (or (not accepted?) (not timeout?))
+                (or (not accepted?) (nil? result) (= :aborted status))
+                (or (not= :aborted status)
+                    (and termination (= (:duration-ms termination) (:duration-ms result))))
+                (or (nil? termination) (nil? result) (= :aborted status))
+                (or (nil? result) (not= :interrupted (:outcome ack)))
+                (or (nil? result) (not= :timed-out (:outcome ack))
+                    (= :timed-out status))
+                (or (nil? result) (not= :completed (:outcome ack))
+                    (#{:passed :failed :execution-error} status)))
+      (refuse! "Inconsistent job abort evidence or receipt"
+               {:id (:id dispatch) :status status}))
+    (when evidence
+      (cond-> {:state (cond
+                        (= :aborted status) :aborted
+                        termination :terminated-without-receipt
+                        accepted? :accepted-unverified
+                        (= :rejected (:decision ack)) :rejected
+                        (= :already-terminal (:decision ack)) :already-terminal
+                        result :late-request
+                        timeout? :late-request
+                        :else :requested)
+               :selection (:selection request)
+               :requested-at (:requested-at request)}
+        ack (assoc :decision (:decision ack) :decision-outcome (:outcome ack)
+                   :decision-elapsed-ns (:elapsed-ns ack))
+        termination (assoc :termination-scope (get-in termination [:proof :scope])
+                           :termination-verified-at (:verified-at termination))))))

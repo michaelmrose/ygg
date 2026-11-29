@@ -66,7 +66,7 @@
 (defn- outcome-style [status]
   (case status
     (:pass :passed) :pass
-    (:fail :failed :timed-out :execution-error) :fail
+    (:fail :failed :timed-out :aborted :execution-error) :fail
     (:incomplete :blocked :waiting :claimed-without-result) :warn
     :dim))
 (defn- outcome-text [status]

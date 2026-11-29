@@ -4526,6 +4526,10 @@ sys.exit(2)")
             adaptive-await! (ns-resolve n 'await-adaptive-process!)
             abort-observer (ns-resolve n 'job-abort-observer)
             publish-abort! (ns-resolve n 'publish-bound-abort!)
+            record-session! (ns-resolve n 'record-session!)
+            publish-result! (ns-resolve n 'publish-result!)
+            read-result! (ns-resolve n 'read-result!)
+            observation (ns-resolve n 'duration-observation)
             jobs [(assoc (job "a" ["true"]) :timeout-ms 3000)
                   (assoc (job "b" ["true"]) :timeout-ms 3000)]
             opts {:soft-timeout-ms 100 :timeout-factor 2M}
@@ -4583,6 +4587,7 @@ sys.exit(2)")
                 sent? (atom false)
                 process (.start (ProcessBuilder. ^java.util.List ["setsid" "--wait" "--" "sleep" "10"]))]
             (try
+              (record-session! run "a" process)
               (is (= :abort-accepted
                      (adaptive-await! process 3000
                                       (fn [ms]
@@ -4599,11 +4604,37 @@ sys.exit(2)")
                     proof (terminate! process)]
                 (is (not (.isAlive process)))
                 (is (not (verified? claim (:dispatch ticket) 3000)))
+                (let [entry (first (:jobs (report! (str run) false)))]
+                  (is (= :unresolved (:execution-outcome entry)))
+                  (is (= :accepted-unverified (get-in entry [:abort-evidence :state]))))
                 (is (thrown? Exception (publish! claim 3000 (assoc proof :status :unverified))))
                 (is (= :subprocess-group (:scope proof)))
                 (publish! claim 3000 proof)
                 (is (verified? claim (:dispatch ticket) 3000))
-                (is (not (verified? claim (:dispatch ticket) 3001))))
+                (is (not (verified? claim (:dispatch ticket) 3001)))
+                (is (= :terminated-without-receipt
+                       (get-in (report! (str run) false) [:jobs 0 :abort-evidence :state])))
+                (spit (file run "logs" "a.log") "aborted fixture")
+                (publish-result! run manifest
+                                 {:id "a" :runtime (:runtime a) :worker-id "current-worker"
+                                  :started-at (str started) :completed-at (str (java.time.Instant/now))
+                                  :status :aborted :exit-code nil :duration-ms 3000 :log "logs/a.log"})
+                (is (= :aborted (:status (read-result! run manifest "a"))))
+                (let [report (report! (str run) false)
+                      entry (first (:jobs report))]
+                  (is (= :incomplete (:overall report)))
+                  (is (= :aborted (:execution-outcome entry)))
+                  (is (= :aborted (get-in entry [:abort-evidence :state])))
+                  (is (nil? (observation entry)))
+                  (is (nil? (observation (assoc entry :timeout-evidence
+                                                {:timeout-ms 3000 :elapsed-ms 3000})))))
+                ;; A mismatched process group cannot support the receipt.
+                (let [f (file claim "session.edn") old (slurp f)]
+                  (try
+                    (spit f (pr-str (update (edn/read-string old) :pid inc)))
+                    (is (thrown? Exception (read-result! run manifest "a")))
+                    (is (thrown? Exception (report! (str run) false)))
+                    (finally (spit f old)))))
               (finally (.destroyForcibly process)
                        (.waitFor process 5 TimeUnit/SECONDS))))
           ;; Exercise the actual subprocess wait seam separately: it observes

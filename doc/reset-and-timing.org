@@ -725,3 +725,31 @@ receipt refusal before evidence exists; a controlled JVM socket-wait
 fixture checks the separate abort reason and unchanged interruption flag.
 The native reset/shutdown race and owned replacement acceptance remain
 explicit follow-up checks.
+
+* Adaptive timeout project — revision 11 of 12
+
+Report reconciliation reads abort termination, acknowledgement and
+request in reverse publication order, then the crossing/start evidence.
+The worker's arbitration is replayed against the recorded sample rather
+than trusting an acknowledgement label. An aborted receipt requires the
+complete matching chain, correct execution-mode proof scope and, for
+subprocesses, the recorded process-group PID. Workers also validate
+aborted receipts before consuming them. Conflicts between accepted
+abort and timeout or other terminal receipts are rejected.
+
+Reports distinguish requested, late request, rejected, already terminal,
+accepted-unverified, terminated-without-receipt and aborted. Neither
+acceptance nor termination alone completes a claimed job. Explain
+displays the operator state and session diagnostic logs. Historical
+reports without aborts retain their existing count shape. Aborted
+durations are explicitly excluded from scheduling observations, even
+if a synthetic observation also carries a timeout field; adaptive
+baselines already require a normally completed passed/failed receipt.
+
+Added reconciliation tests and extended the live subprocess fixture
+through receipt validation and report/history exclusion. Public soft
+timeouts remain gated deliberately: native full-path acceptance,
+including shutdown/reset races, persistent replacement, terminal
+availability and continuation has not been established. The next
+revision must address those blockers rather than expose an untested
+process-termination control. No Gesso changes.

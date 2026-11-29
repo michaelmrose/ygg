@@ -377,6 +377,8 @@
           (validate-timeout-policy! validated)
           validated)))))
 
+(declare validate-aborted-result!)
+
 (defn- read-result! [run manifest id]
   (let [f (io/file run "results" (str id ".edn"))
         p (.toPath f)
@@ -391,6 +393,8 @@
                        (terminal-statuses (:status r)))
                   "Unrecognized or mismatched job result"
                   {:job id :file (str f)})
+        (when (= :aborted (:status r))
+          (validate-aborted-result! run manifest r))
         r))))
 
 (defn- read-results! [run manifest]
@@ -1804,6 +1808,48 @@
               (parse-instant! (:observed-at record) :observed-at id)
               [id record])))))
 
+(defn- abort-evidence-for! [run manifest id evidence start crossing result timeout?]
+  (let [job (some #(when (= id (:id %)) %) (:jobs manifest))
+        mode (runtime-execution manifest (:runtime job))
+        scope (case mode
+                :subprocess :subprocess-group
+                :persistent-jvm :admitted-process-group)
+        session (when (and (:termination evidence) (= mode :subprocess))
+                  (let [f (io/file run "claims" id "session.edn")]
+                    (check-artifact! f false)
+                    (let [record (read-edn! (slurp f) "abort subprocess session")]
+                      (require! (and (= #{:format :version :pid} (set (keys record)))
+                                     (= session-format (:format record))
+                                     (= 1 (:version record))
+                                     (integer? (:pid record)) (pos? (:pid record)))
+                                "Invalid abort subprocess session evidence" {:id id})
+                      record)))]
+    (when (:termination evidence)
+      (require! (and start crossing
+                     (or (nil? result)
+                         (= (select-keys start [:worker-id :started-at :runtime])
+                            (select-keys result [:worker-id :started-at :runtime]))))
+                "Abort termination disagrees with job start" {:id id}))
+    (job-abort/reconcile! evidence
+                          (prompt-broker/dispatch-ticket start)
+                          crossing result timeout? scope (:pid session))))
+
+(defn- validate-aborted-result! [run manifest result]
+  ;; Workers must not consume a fabricated aborted receipt to block
+  ;; dependents or finish their claim loop. Verify the chain at receipt read.
+  (let [id (:id result)
+        claim (io/file run "claims" id)
+        _ (check-artifact! claim true)
+        evidence (job-abort/read-evidence! claim)
+        starts (read-job-starts! run manifest {id result} #{id})
+        crossing-file (io/file claim "soft-timeout.edn")
+        crossing (when (Files/exists (.toPath crossing-file) no-follow)
+                   (get (read-job-soft-crossings! run manifest starts #{id}) id))
+        timeout? (Files/exists (.toPath (io/file claim "timeout.edn")) no-follow)]
+    (require! (= :aborted (:state (abort-evidence-for! run manifest id evidence
+                                                      (starts id) crossing result timeout?)))
+              "Aborted receipt lacks reconciled termination evidence" {:id id})))
+
 (defn- validate-result! [by-id results artifacts id result]
   (let [job (by-id id)
         deps (:depends-on job)
@@ -1983,21 +2029,31 @@
         timeout-ids (into #{} (filter #(Files/exists
                                         (.toPath (io/file run "claims" % "timeout.edn"))
                                         no-follow)) (:claims artifacts))
+        ;; Read abort children before their crossing/start parents. This
+        ;; order avoids inventing contradictions during live publication.
+        abort-records (into {}
+                            (keep (fn [id]
+                                    (when-let [e (job-abort/read-evidence!
+                                                  (io/file run "claims" id))]
+                                      [id e])))
+                            (:claims artifacts))
         crossing-ids (into #{} (filter #(Files/exists
                                          (.toPath (io/file run "claims" % "soft-timeout.edn"))
                                          no-follow)) (:claims artifacts))
         starts (read-job-starts! run manifest results (:claims artifacts))
         timeouts (read-job-timeouts! run manifest results starts timeout-ids)
-        crossings (read-job-soft-crossings! run manifest starts crossing-ids)]
+        crossings (read-job-soft-crossings! run manifest starts crossing-ids)
+        aborts (into {}
+                     (map (fn [[id evidence]]
+                            [id (abort-evidence-for! run manifest id evidence
+                                                     (starts id) (crossings id)
+                                                     (results id) (contains? timeouts id))]))
+                     abort-records)]
     (doseq [[id result] results]
       (validate-result! by-id results artifacts id result)
       (when (= :aborted (:status result))
-        (require! (and (contains? crossings id)
-                       (job-abort/verified-receipt?
-                        (io/file run "claims" id)
-                        (prompt-broker/dispatch-ticket (starts id))
-                        (:duration-ms result)))
-                  "Aborted receipt lacks verified termination evidence" {:id id}))
+        (require! (= :aborted (get-in aborts [id :state]))
+                  "Aborted receipt lacks reconciled termination evidence" {:id id}))
       (when (and (= :timed-out (:status result))
                  (= :persistent-jvm (runtime-execution manifest (:runtime result))))
         (require! (contains? timeouts id)
@@ -2035,7 +2091,11 @@
                               (assoc :timeout-evidence (select-keys (timeouts id)
                                                                     [:reason :seq :observed-at
                                                                      :timeout-ms :elapsed-ms]))
-                              (contains? timeouts id)
+                              (contains? aborts id)
+                              (assoc :abort-evidence (aborts id))
+                              (or (contains? timeouts id)
+                                  (and (contains? aborts id)
+                                       (= :persistent-jvm (runtime-execution manifest runtime))))
                               (assoc :session-diagnostic-logs
                                      (->> (:session-logs artifacts)
                                           (filter #(= (:worker-id (starts id)) (:worker-id %)))
@@ -2231,14 +2291,19 @@
     (println)
     (println (tint :title "YGG EXPLAIN") (tint (if (seq bad) :fail :pass) (count bad)) "unsuccessful job(s)")
     (println (tint :dim (divider-line 72)))
-    (doseq [[index {:keys [id status log blocked-by timeout-evidence session-diagnostic-logs]}] (map-indexed vector bad)]
+    (doseq [[index {:keys [id status log blocked-by timeout-evidence abort-evidence session-diagnostic-logs]}] (map-indexed vector bad)]
       (println (str " " (inc index) (glyph " │ " ". ") id " [" (outcome-text status) "]"))
       (when timeout-evidence
         (println "    Confirmed JVM response timeout:"
                  (:timeout-ms timeout-evidence) "ms deadline;"
-                 (:elapsed-ms timeout-evidence) "ms elapsed including teardown")
-        (doseq [path session-diagnostic-logs]
-          (println "    JVM diagnostic log (may contain thread dump):" path)))
+                 (:elapsed-ms timeout-evidence) "ms elapsed including teardown"))
+      (when abort-evidence
+        (println "    Operator abort:" (name (:state abort-evidence))
+                 "selection" (:selection abort-evidence))
+        (when (:termination-scope abort-evidence)
+          (println "    Verified termination scope:" (name (:termination-scope abort-evidence)))))
+      (doseq [path session-diagnostic-logs]
+        (println "    JVM diagnostic log (may contain thread dump):" path))
       (when (seq blocked-by)
         (println "    Blocked by:" (str/join ", " blocked-by)))
       (if-not log
@@ -2604,8 +2669,9 @@
 (defn- duration-observation
   "Only validated report evidence is eligible. A timeout is a conservative
   observation of occupied time, not a completed execution or a success."
-  [{:keys [status duration-ms timeout-evidence]}]
-  (let [timed-out? (or (= :timed-out status) (some? timeout-evidence))
+  [{:keys [status duration-ms timeout-evidence execution-outcome]}]
+  (when-not (or (= :aborted status) (= :aborted execution-outcome))
+    (let [timed-out? (or (= :timed-out status) (some? timeout-evidence))
         ms (cond
              timeout-evidence (max (:timeout-ms timeout-evidence)
                                    (:elapsed-ms timeout-evidence)
@@ -2613,7 +2679,7 @@
              (#{:passed :failed :timed-out} status) duration-ms
              :else nil)]
     (when (and (integer? ms) (pos? ms))
-      {:duration-ms ms :timed-out? timed-out?})))
+      {:duration-ms ms :timed-out? timed-out?}))))
 
 (defn- recent-duration-samples [history job-ids]
   (reduce (fn [acc {:keys [report]}]
@@ -3268,7 +3334,8 @@
   ;; A presence check is deliberately only an advisory expiry condition.
   ;; The ordinary receipt reader still validates terminal evidence.
   (or (Files/exists (.toPath (io/file run "results" (str id ".edn"))) no-follow)
-      (Files/exists (.toPath (io/file run "claims" id "timeout.edn")) no-follow)))
+      (Files/exists (.toPath (io/file run "claims" id "timeout.edn")) no-follow)
+      (Files/exists (.toPath (io/file run "claims" id "abort-termination.edn")) no-follow)))
 
 (defn- read-live-soft-notice! [run manifest id]
   ;; Advisory scan only: presence of a terminal artifact suppresses a notice,
