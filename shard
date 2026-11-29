@@ -1152,6 +1152,20 @@
   [:passed :failed :timed-out :execution-error :blocked
    :claimed-without-result :waiting :ready])
 
+(defn- execution-outcome
+  "Classify validated report evidence independently of pass/fail status.
+  A missing receipt is unresolved, not proof of a timeout or interruption.
+  Explicit interruption requires separate durable evidence."
+  [status]
+  (case status
+    (:passed :failed) :completed
+    :timed-out :timed-out
+    :execution-error :execution-error
+    :blocked :blocked
+    :claimed-without-result :unresolved
+    (:ready :waiting) :not-started
+    (fail! "Unknown job execution outcome" {:status status})))
+
 (defn- safe-entries! [dir]
   (require! (Files/isDirectory (.toPath (io/file dir))
                                (make-array LinkOption 0))
@@ -1396,7 +1410,8 @@
                                            (contains? (:claims artifacts) id) :claimed-without-result
                                            (every? #(= :passed (:status (get results %))) depends-on) :ready
                                            :else :waiting))]
-                            (cond-> {:id id :gate gate :runtime runtime :status status}
+                            (cond-> {:id id :gate gate :runtime runtime :status status
+                                      :execution-outcome (execution-outcome status)}
                               result (assoc :duration-ms (:duration-ms result)
                                             :log (:log result)
                                             :worker-id (:worker-id result)

@@ -48,6 +48,31 @@ bounded recent-history window and successful-only duration policy remain.
 Worker logs now include SHARD JOB START, job identifier, UTC timestamp and
 configured timeout, including for jobs which never return a receipt.
 
+* Execution outcome contract
+
+The report's additive :execution-outcome field classifies validated job
+evidence without changing the existing :status, receipt version, overall
+result, claim ownership, or scheduling policy.
+
+- :completed :: A terminal :passed or :failed receipt. An assertion failure
+  is still a completed execution.
+- :timed-out :: An explicit validated :timed-out receipt, not an inference
+  from a missing result. Currently subprocess jobs can publish this receipt.
+- :execution-error :: A validated execution-error receipt; this is distinct
+  from a test assertion failure or a confirmed deadline expiry.
+- :blocked :: A validated blocked receipt; the test was not executed.
+- :unresolved :: A claim exists but no terminal receipt exists. The process
+  may still be active, interrupted, crashed, or timed out without publishing
+  evidence. Even a claim older than the declared timeout remains unresolved.
+- :not-started :: A ready or waiting job with no claim or result.
+
+An explicit interruption outcome is reserved for future durable cancellation
+evidence. An SSH disconnect, reset, missing result, or aged claim alone is
+not sufficient to classify a job as timed out or interrupted. Neither an
+unresolved nor a not-started entry supplies an elapsed duration. Subsequent
+revisions will add durable start/timeout evidence and use it in scheduling;
+this revision does not change execution or recover poisoned JVM sessions.
+
 * Regression checks
 
 #+begin_src sh

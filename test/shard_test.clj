@@ -238,7 +238,14 @@
         (is (= :blocked (get-in outcomes ["c-block" :status])))
         (is (= ["b-fail"] (get-in outcomes ["c-block" :blocked-by])))
         (is (= :timed-out (get-in outcomes ["d-timeout" :status])))
-        (is (= :passed (get-in outcomes ["e-after" :status])))))))
+        (is (= :passed (get-in outcomes ["e-after" :status])))
+        (is (= {"a-pass" :completed
+                "b-fail" :completed
+                "c-block" :blocked
+                "d-timeout" :timed-out
+                "e-after" :completed}
+               (into {} (map (juxt :id :execution-outcome))
+                     (get-in report-result [:edn :jobs]))))))))
 
 (defn- seed-explain-result!
   "A validated immutable receipt fixture; no sandbox process is needed to
@@ -341,7 +348,32 @@
         (is (= :incomplete (get-in r [:edn :overall])))
         (is (= 1 (get-in r [:edn :counts :claimed-without-result])))
         (is (= 1 (get-in r [:edn :counts :passed])))
-        (is (not (exists? (file (:run fx) "results" "abandoned.edn"))))))))
+        (is (not (exists? (file (:run fx) "results" "abandoned.edn"))))
+        (is (= {"abandoned" :unresolved "unclaimed" :completed}
+               (into {} (map (juxt :id :execution-outcome))
+                     (get-in r [:edn :jobs]))))))))
+
+(deftest execution-outcomes-do-not-infer-timeouts-from-missing-receipts
+  (with-fixture
+    (fn [fx]
+      (enumerate! fx [(assoc (job "claimed" ["true"]) :timeout-ms 100)
+                      (job "dependent" ["true"] ["claimed"])
+                      (job "ready" ["true"])])
+      (let [claim (file (:run fx) "claims" "claimed")]
+        (is (.mkdir claim))
+        (Files/setLastModifiedTime (.toPath claim)
+                                   (java.nio.file.attribute.FileTime/fromMillis
+                                     (- (System/currentTimeMillis) 60000))))
+      (let [r (report fx)
+            entries (into {} (map (juxt :id identity))
+                          (get-in r [:edn :jobs]))]
+        (is (= 1 (:exit r)))
+        (is (= :incomplete (get-in r [:edn :overall])))
+        (is (= :unresolved (get-in entries ["claimed" :execution-outcome])))
+        (is (= :not-started (get-in entries ["dependent" :execution-outcome])))
+        (is (= :not-started (get-in entries ["ready" :execution-outcome])))
+        (is (not (contains? (entries "claimed") :duration-ms)))
+        (is (= 0 (get-in r [:edn :counts :timed-out])))))))
 
 (deftest reporter-rejects-tampered-results-and-unsafe-artifacts
   (doseq [[label mutation]
