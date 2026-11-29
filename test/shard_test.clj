@@ -2879,9 +2879,9 @@ sys.exit(2)")
               (partition 2 1 opts))
         "Short /tmp is still a per-job tmpfs, never the shared host /tmp")))
 
-;; v1180: Duration history is derived from complete, validated immutable run
-;; receipts.  In particular, a targeted single-gate run must not reset all
-;; other job estimates, and failed browser launches are not durations to learn.
+;; Duration history is derived from validated immutable run evidence.
+;; Scoped runs must not erase unrelated observations; completed failures
+;; count as occupied time, but missing receipts and execution errors do not.
 (defn- seed-schedule-history-run!
   [fx ordinal jobs observations]
   (let [run (file (:project fx) ".ygg" "runs"
@@ -2937,8 +2937,8 @@ sys.exit(2)")
               _ (is (= :incomplete (:overall (report-data (str incomplete) false))))
               current (do (enumerate! fx jobs) (read-manifest fx))
               schedule (prepare (:project fx) current specs)]
-          (is (= 2000 (get-in schedule [:estimated-ms "alpha"]))
-              "The eight newest successful alpha durations average to 2s")
+          (is (= 1876 (get-in schedule [:estimated-ms "alpha"]))
+              "The eight newest valid durations include the completed failure")
           (is (= 45000 (get-in schedule [:estimated-ms "beta"]))
               "Ten unrelated scoped runs must not discard beta history")
           (is (= 45000 (get-in schedule [:estimated-ms "gamma"]))
@@ -2951,7 +2951,7 @@ sys.exit(2)")
           ;; it doesn't accumulate a lifetime average of the old 900s runs.
           (seed-schedule-history-run!
             fx 14 [a] {"alpha" {:status :passed :duration-ms 9000}})
-          (is (= 3000 (get-in (prepare (:project fx) current specs)
+          (is (= 2876 (get-in (prepare (:project fx) current specs)
                               [:estimated-ms "alpha"]))))))))
 
 (deftest scheduling-empty-history-retains-safe-default
@@ -3257,12 +3257,7 @@ sys.exit(2)")
              (set (map #(get-in % [:unit :name])
                        (:jobs (select "gesso.model" ambiguous)))))))))
 
-(defn -main [& _]
-  (let [{:keys [fail error]} (run-tests 'shard-test)]
-    (when (pos? (+ fail error)) (System/exit 1))))
 
-(when (= *file* (System/getProperty "babashka.file"))
-  (apply -main *command-line-args*))
 
 (deftest scheduling-learns-from-validated-receipts-in-incomplete-runs
   (with-fixture
@@ -3280,8 +3275,77 @@ sys.exit(2)")
             schedule (prepare (:project fx) (read-manifest fx)
                               [{:index 1 :workspace (str (:workspace fx)) :runtime :jvm}])]
         (is (= 123000 (get-in schedule [:estimated-ms "alpha"])))
-        (is (= 123000 (get-in schedule [:estimated-ms "beta"])))
+        (is (= 2 (get-in schedule [:estimated-ms "beta"])))
         (is (= 123000 (get-in schedule [:estimated-ms "gamma"])))
         (is (= :lpt (:origin schedule))
             "Do not adopt the incomplete run as a warm-start schedule")
         (is (= :incomplete (:overall (report-data (str history) false))))))))
+
+(deftest scheduling-budgets-confirmed-timeouts-without-inflating-unknown-jobs
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            schedule-data (ns-resolve ns 'scheduling-data)
+            root (:project fx)
+            jobs [(persistent-job "hung" "shard.hung-test" [] 1800000)
+                  (persistent-job "unknown" "shard.unknown-test")
+                  (persistent-job "unresolved" "shard.unresolved-test")]
+            run (file root ".ygg" "runs" "run-20261029-000001-history")
+            historical (assoc fx :run run)]
+        (.mkdirs (file root ".ygg" "runs"))
+        (enumerate-persistent! historical
+                               (persistent-runtime ["clojure" "-M" "-m" "shard.worker.jvm"])
+                               jobs)
+        (let [manifest (read-manifest historical)
+              start {:format :shard/job-start :version 1
+                     :inventory-sha256 (:inventory-sha256 manifest)
+                     :id "hung" :runtime :jvm :worker-id "worker-a"
+                     :started-at "2026-10-28T00:00:00Z" :timeout-ms 1800000}
+              timeout (assoc start :format :shard/job-timeout
+                                   :observed-at "2026-10-28T00:30:00Z"
+                                   :elapsed-ms 1800000
+                                   :reason :response-timeout :seq 1)]
+          (is (.mkdir (file run "claims" "hung")))
+          (spit (file run "claims" "hung" "start.edn") (pr-str start))
+          (spit (file run "claims" "hung" "timeout.edn") (pr-str timeout))
+          (is (.mkdir (file run "claims" "unresolved")))
+          (spit (file run "schedule.edn")
+                (pr-str {:format :shard/schedule :version 1
+                         :inventory-sha256 (:inventory-sha256 manifest)
+                         :worker-count 1 :runtimes [:jvm]
+                         :queues [(mapv :id jobs)]}))
+          (let [data (schedule-data root jobs)]
+            (is (= :incomplete (get-in data [:history 0 :report :overall])))
+            (is (= {"hung" 1800000 "unknown" 60000 "unresolved" 60000}
+                   (:estimated data)))))))))
+
+(deftest scheduling-timeout-floor-expires-and-observations-are-not-double-counted
+  (let [embedded (persistent-shard-namespace!)
+        ns (-> (:worker embedded) meta :ns)
+        samples (ns-resolve ns 'recent-duration-samples)
+        estimate (ns-resolve ns 'estimated-duration)
+        observation (ns-resolve ns 'duration-observation)
+        history (fn [entries] (mapv (fn [entry] {:report {:jobs [entry]}}) entries))
+        fast {:id "a" :status :passed :duration-ms 1000}
+        timeout {:id "a" :status :timed-out :duration-ms 1800100
+                 :timeout-evidence {:timeout-ms 1800000 :elapsed-ms 1800200}}]
+    (is (nil? (observation {:status :claimed-without-result :duration-ms 900000})))
+    (is (nil? (observation {:status :execution-error :duration-ms 900000})))
+    (is (nil? (observation {:status :blocked :duration-ms 0})))
+    (is (= {:duration-ms 1000 :timed-out? false}
+           (observation {:status :failed :duration-ms 1000})))
+    (is (= {:duration-ms 1800000 :timed-out? true}
+           (observation {:status :timed-out :duration-ms 1800000})))
+    (let [recent (get (samples (history (cons fast [timeout])) #{"a"}) "a")]
+      (is (= 2 (count recent)))
+      (is (= 1800200 (estimate recent))))
+    (is (= 1000 (estimate (get (samples (history (concat (repeat 8 fast) [timeout]))
+                                      #{"a"}) "a"))))))
+
+(defn -main [& _]
+  (let [{:keys [fail error]} (run-tests 'shard-test)]
+    (when (pos? (+ fail error)) (System/exit 1))))
+
+(when (= *file* (System/getProperty "babashka.file"))
+  (apply -main *command-line-args*))

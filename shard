@@ -2005,7 +2005,7 @@
                 best))))))))
 
 ;; Bound the amount of history examined even after hundreds of project runs.
-;; Within that recent history, each job uses its last 8 successful executions;
+;; Within that recent history, each job uses its last 8 valid observations;
 ;; a scoped run contributes only to jobs it actually completed.  Immutable,
 ;; validated receipts remain the authority; there is no second mutable timing
 ;; database to become inconsistent with a run's published evidence.
@@ -2039,29 +2039,54 @@
                (sort-by #(.getName ^java.io.File %) #(compare %2 %1))
                (take duration-history-scan-limit)))))
 
-(defn- recent-duration-averages [history job-ids]
-  (let [observations
-        (reduce (fn [acc {:keys [report]}]
-                  (reduce (fn [samples {:keys [id duration-ms status]}]
-                            (if (and (contains? job-ids id)
-                                     (= :passed status)
-                                     (integer? duration-ms)
-                                     (pos? duration-ms)
-                                     (< (count (get samples id []))
-                                        duration-sample-window))
-                              (update samples id (fnil conj []) duration-ms)
-                              samples))
-                          acc (:jobs report)))
-                {} history)]
-    (into {} (for [[id durations] observations
-                   :when (seq durations)]
-               [id (long (Math/round (/ (double (reduce + durations))
-                                         (count durations))))]))))
+(defn- duration-observation
+  "Only validated report evidence is eligible. A timeout is a conservative
+  observation of occupied time, not a completed execution or a success."
+  [{:keys [status duration-ms timeout-evidence]}]
+  (let [timed-out? (or (= :timed-out status) (some? timeout-evidence))
+        ms (cond
+             timeout-evidence (max (:timeout-ms timeout-evidence)
+                                   (:elapsed-ms timeout-evidence)
+                                   (or duration-ms 0))
+             (#{:passed :failed :timed-out} status) duration-ms
+             :else nil)]
+    (when (and (integer? ms) (pos? ms))
+      {:duration-ms ms :timed-out? timed-out?})))
+
+(defn- recent-duration-samples [history job-ids]
+  (reduce (fn [acc {:keys [report]}]
+            (reduce (fn [samples {:keys [id] :as entry}]
+                      (if (and (contains? job-ids id)
+                               (< (count (get samples id []))
+                                  duration-sample-window))
+                        (if-let [sample (duration-observation entry)]
+                          (update samples id (fnil conj []) sample)
+                          samples)
+                        samples))
+                    acc (:jobs report)))
+          {} history))
+
+(defn- mean-duration [samples]
+  (long (Math/round (/ (double (reduce + (map :duration-ms samples)))
+                       (count samples)))))
+
+(defn- estimated-duration [samples]
+  ;; A recent confirmed timeout is a lower bound on the duration budget.
+  ;; It expires naturally after eight newer eligible observations.
+  (max (mean-duration samples)
+       (reduce max 0 (map :duration-ms (filter :timed-out? samples)))))
 
 (defn- scheduling-data [root jobs]
   (let [history (vec (recent-run-data root))
-        observed (recent-duration-averages history (set (map :id jobs)))
-        known (sort (vals observed))
+        samples (recent-duration-samples history (set (map :id jobs)))
+        observed (into {} (map (fn [[id observations]]
+                                 [id (estimated-duration observations)])) samples)
+        ;; Do not turn one known hung test into a timeout-sized default for
+        ;; every unseen test. Use the median of ordinary completion averages.
+        known (sort (keep (fn [[_ observations]]
+                           (let [completed (remove :timed-out? observations)]
+                             (when (seq completed) (mean-duration completed))))
+                         samples))
         default-ms (if (seq known)
                      (max 1000 (nth known (quot (count known) 2)))
                      60000)]

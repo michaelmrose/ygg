@@ -41,10 +41,11 @@ destroyed. A reset does not roll back or edit application source files.
 
 * Scheduling and diagnosis
 
-A validated successful receipt is a duration observation even if another job
-in the same historical run did not finish. Incomplete reports remain incomplete;
-only complete reports are eligible as warm-start schedules. The existing
-bounded recent-history window and successful-only duration policy remain.
+A validated passed or failed receipt is a duration observation even if
+another job in the same historical run did not finish. Validated terminal
+timeouts and persistent JVM timeout evidence also supply observations.
+Incomplete reports remain incomplete; only complete reports are eligible
+as warm-start schedules. The existing bounded recent-history window remains.
 Worker logs now include SHARD JOB START, job identifier, UTC timestamp and
 configured timeout, including for jobs which never return a receipt.
 
@@ -108,7 +109,29 @@ without inventing a terminal receipt. The job status remains
 throws the original exception; no continuation or change to the safety
 boundary occurs. If teardown itself throws before the original deadline
 exception reaches Shard, this revision does not record a confirmed timeout.
-Scheduling will consume the validated observations in a later revision.
+Scheduling consumes these validated observations as occupied time.
+
+* Timeout-aware duration estimates
+
+Within the latest 64 run directories, each job retains at most eight valid
+positive duration observations. A completed pass or failure supplies its
+receipt duration. A terminal timeout supplies its receipt duration; a
+persistent JVM timeout observation supplies the maximum of its declared
+deadline, observed elapsed duration and any terminal timeout duration.
+One job contributes at most one sample per run.
+
+The estimate is the greater of the rolling arithmetic mean and the largest
+confirmed timeout duration in that window. A timeout naturally loses its
+influence after eight newer eligible observations. This conservative floor
+prevents a few quick successes from hiding a recent long hang.
+
+Blocked jobs, execution errors and unresolved claims without timeout evidence
+supply no samples. The default for unseen jobs uses the median of per-job
+ordinary completion averages (at least 1000 ms), or 60000 ms when no such
+observations exist; timeout-only history does not inflate unknown jobs.
+Historical estimates are advisory, never a replacement for execution
+deadlines or validated results. Queue priority and safe worker continuation
+remain separate subsequent changes.
 
 * Regression checks
 
