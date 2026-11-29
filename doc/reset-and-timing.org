@@ -236,6 +236,32 @@ for a timeout, without misattributing the whole session log to one job.
 The live JVM regression checks for a HotSpot dump when pidfds are usable.
 No job result or recovery guarantee changes in this revision.
 
+* Explicit verified session termination
+
+A poisoned JVM is unusable, but poisoning is not termination evidence.
+Every real admitted or test-only session now tracks termination separately.
+Only after the wrapper has exited, the admitted process group has no live
+members, both control channels are closed, and the socket directory is
+removed does termination-evidence return a host-local :verified record.
+The record binds session and worker identity, exit code, scope, teardown
+mode and verification timestamp. Test-only evidence covers only the direct
+child; it cannot authorize production replacement.
+
+A failed teardown retains :unverified state and propagates its exception,
+with the triggering execution exception preserved as a suppressed cause.
+Verified process exit is retained separately across socket cleanup failures.
+A retry therefore need not signal a numeric group already verified extinct,
+and an already verified abort is idempotent. If an attempt begins with an
+exited wrapper and live group members, it refuses to signal that now
+unverified group rather than trusting a potentially reused numeric group ID.
+
+The process proof remains scoped to the admitted Linux process group and
+the existing sandbox contract. It is not a durable certificate across host
+restarts or independent proof of a clean clone filesystem. Replacement
+admission and worker continuation are later changes; a timeout still fails
+the worker. Regressions exercise real child exit, cleanup failure, preserved
+causes, idempotent retry, and refusal to signal an unverified live group.
+
 * Regression checks
 
 #+begin_src sh

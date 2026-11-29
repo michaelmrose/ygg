@@ -134,35 +134,40 @@
           (require-valid! (.waitFor process 5 TimeUnit/SECONDS)
                           :termination-unverified "Test JVM child has not terminated"))
       (let [pgid (.pid process)]
-        ;; Signal only a known group. Failure here MUST NOT be called cleanup.
-        (when (.isAlive process)
-          (try
-            (verify-group-leader! process)
-            (catch Throwable t
-              ;; Unknown PGID: never send a negative-PID group signal. Try
-              ;; best-effort direct/descendant teardown, but preserve the
-              ;; original refusal as an unverified safety boundary.
-              (doseq [^java.lang.ProcessHandle child (iterator-seq
-                                            (.iterator (.descendants (.toHandle process))))]
-                (.destroyForcibly child))
-              (.destroyForcibly process)
-              (.waitFor process 2 TimeUnit/SECONDS)
-              (throw t))))
-        (when (seq (group-members! pgid))
-          (signal-group! "TERM" pgid))
-        (.waitFor process 1 TimeUnit/SECONDS)
-        (when (seq (group-members! pgid))
-          (signal-group! "KILL" pgid))
-        (.waitFor process 2 TimeUnit/SECONDS)
-        (loop [tries 0]
-          (let [live (group-members! pgid)]
-            (when (seq live)
-              (require-valid! (< tries 20) :termination-unverified
-                              "Production JVM descendants remain alive")
-              (Thread/sleep 100)
-              (recur (inc tries)))))
-        (require-valid! (not (.isAlive process)) :termination-unverified
-                        "Sandbox group wrapper has not terminated")))))
+        ;; If a previous attempt lost the wrapper, a numeric group alone
+        ;; cannot authorize further signals. Do not enter the signalling
+        ;; path at all in this case, even if the group currently looks empty.
+        (if-not (.isAlive process)
+          (require-valid! (empty? (group-members! pgid))
+                          :termination-unverified
+                          "Sandbox wrapper exited with unverified live group; refusing signal")
+          (do
+            (try
+              (verify-group-leader! process)
+              (catch Throwable t
+                ;; Unknown PGID: never send a negative-PID group signal. Try
+                ;; best-effort direct/descendant teardown, but retain refusal.
+                (doseq [^java.lang.ProcessHandle child (iterator-seq
+                                              (.iterator (.descendants (.toHandle process))))]
+                  (.destroyForcibly child))
+                (.destroyForcibly process)
+                (.waitFor process 2 TimeUnit/SECONDS)
+                (throw t)))
+            (when (seq (group-members! pgid))
+              (signal-group! "TERM" pgid))
+            (.waitFor process 1 TimeUnit/SECONDS)
+            (when (seq (group-members! pgid))
+              (signal-group! "KILL" pgid))
+            (.waitFor process 2 TimeUnit/SECONDS)
+            (loop [tries 0]
+              (let [live (group-members! pgid)]
+                (when (seq live)
+                  (require-valid! (< tries 20) :termination-unverified
+                                  "Production JVM descendants remain alive")
+                  (Thread/sleep 100)
+                  (recur (inc tries)))))
+            (require-valid! (not (.isAlive process)) :termination-unverified
+                            "Sandbox group wrapper has not terminated")))))))
 
 (defn- attest-jvm-pid! [session namespace-pid]
   (let [pgid (:process-group session)
@@ -239,13 +244,75 @@
     (Files/deleteIfExists (.resolve dir "control.sock"))
     (Files/deleteIfExists dir)))
 
+(defn termination-evidence
+  "Return a host-local verified termination record, or nil. Poisoning alone
+  is not evidence of termination. Only admitted records can support future
+  production replacement; test-only records attest only the direct child."
+  [session]
+  (when-let [state (:termination session)]
+    (let [record @state]
+      (when (= :verified (:status record)) record))))
+
+(defn- verify-process-termination! [session]
+  (let [^Process process (:process session)]
+    (require-valid! (some? process) :termination-unverified
+                    "No launched process to verify")
+    (require-valid! (not (.isAlive process)) :termination-unverified
+                    "JVM process wrapper is still alive")
+    (when (:admitted? session)
+      (require-valid! (= (.pid process) (:process-group session))
+                      :termination-unverified "Process group identity changed")
+      (require-valid! (empty? (group-members! (:process-group session)))
+                      :termination-unverified "Production JVM group still contains live members"))
+    {:pid (.pid process)
+     :exit-code (.exitValue process)
+     :process-group (:process-group session)
+     :scope (if (:admitted? session) :admitted-process-group :test-child)}))
+
+(defn- finish-termination! [session mode]
+  ;; Caller holds the session lock. Publish final evidence only after all
+  ;; checks succeed. Retain separate process evidence across socket-cleanup
+  ;; failures: never signal an already verified extinct numeric group again.
+  (or (termination-evidence session)
+      (try
+        (release-transport! session)
+        (when-not @(:process-termination session)
+          (when (= :forced mode)
+            (stop-child! (:process session) (:admitted? session)))
+          (reset! (:process-termination session)
+                  (verify-process-termination! session)))
+        (doseq [channel [(:channel session) (:listener session)]]
+          (require-valid! (and (some? channel)
+                               (not (.isOpen ^java.nio.channels.Channel channel)))
+                          :termination-unverified "JVM control transport remains open"))
+        (cleanup-socket! session)
+        (require-valid! (not (Files/exists ^Path (:socket-dir session) no-follow))
+                        :termination-unverified "JVM control socket directory remains")
+        (let [record (merge @(:process-termination session)
+                            (:identity session)
+                            {:status :verified :mode mode
+                             :verified-at (str (java.time.Instant/now))})]
+          (reset! (:termination session) record)
+          record)
+        (catch Throwable t
+          (reset! (:termination session)
+                  {:status :unverified :mode mode :message (.getMessage t)})
+          (throw t)))))
+
 (defn- poison!
-  "Invalidate before teardown; do not clean sockets if descendants remain."
+  "Invalidate before teardown; never reuse a poisoned session."
   [session]
   (reset! (:phase session) :poisoned)
-  (release-transport! session)
-  (stop-child! (:process session) (:admitted? session))
-  (cleanup-socket! session))
+  (finish-termination! session :forced))
+
+(defn- poison-after-failure! [session original]
+  (try
+    (poison! session)
+    (catch Throwable teardown-error
+      ;; Preserve both errors, but keep the teardown refusal primary.
+      (when-not (identical? teardown-error original)
+        (.addSuppressed teardown-error original))
+      (throw teardown-error))))
 
 (defn- accept-before! [^ServerSocketChannel listener ^Process process timeout-ms]
   (.configureBlocking listener false)
@@ -454,6 +521,8 @@
                                :input (Channels/newInputStream ^SocketChannel @channel)
                                :output (Channels/newOutputStream ^SocketChannel @channel)
                                :phase (atom :starting)
+                               :termination (atom {:status :pending})
+                               :process-termination (atom nil)
                                :process-group (when admitted? (.pid ^Process @process))
                                :attested-host-pid (atom nil)
                                :next-seq (atom 1)
@@ -517,7 +586,7 @@
                              (.getMessage diagnostic-error))))))
             (finally
               ;; Even a failed or interrupted diagnostic MUST reach teardown.
-              (poison! session)))
+              (poison-after-failure! session t)))
           (throw t))))))
 
 (defn stop!
@@ -540,16 +609,11 @@
                           :shutdown-timeout "JVM failed to terminate after shutdown")
           (require-valid! (zero? (.exitValue ^Process (:process session)))
                           :nonzero-exit "JVM exited nonzero after shutdown")
-          (when (:admitted? session)
-            (require-valid! (empty? (group-members! (:process-group session)))
-                            :termination-unverified
-                            "Production JVM group still contains live descendants"))
+          (finish-termination! session :orderly)
           (reset! (:phase session) :stopped)
-          (release-transport! session)
-          (cleanup-socket! session)
           {:status :stopped :pid (:pid session) :jobs (count @(:completed-job-ids session))})
         (catch Throwable t
-          (poison! session)
+          (poison-after-failure! session t)
           (throw t))))))
 
 (defn abort!

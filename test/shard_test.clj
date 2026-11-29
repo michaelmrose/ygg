@@ -2516,6 +2516,11 @@ sys.exit(2)")
                     (is (= :threw (:status outcome)) (pr-str outcome)))))
               (is (= :poisoned @(:phase @s)))
               (is (not (.isAlive ^Process (:process @s))))
+              (let [evidence ((requiring-resolve 'shard.runtime.jvm-session/termination-evidence) @s)]
+                (is (= :verified (:status evidence)))
+                (is (= :forced (:mode evidence)))
+                (is (= :test-child (:scope evidence)))
+                (is (= (get-in @s [:identity :session-id]) (:session-id evidence))))
               (let [probe (exec! (:project fx)
                                  ["python3" "-c"
                                   "import os,signal; fd=os.pidfd_open(os.getpid()); os.close(fd); assert hasattr(signal,'pidfd_send_signal')"]
@@ -3645,6 +3650,93 @@ sys.exit(2)")
               (let [old (simulate-independent-dispatch (prefs) estimates)]
                 (is (pos? (get-in old [:starts hung])))
                 (is (= (set (keys estimates)) (set (keys (:starts old)))))))))))))
+
+(defn- with-termination-fixture [f]
+  (with-fixture
+    (fn [fx]
+      (require 'shard.runtime.jvm-session)
+      (let [dir (.toPath (file (:base fx) "termination-control"))
+            _ (Files/createDirectory dir attrs)
+            channel (java.nio.channels.SocketChannel/open)
+            listener (java.nio.channels.ServerSocketChannel/open)
+            process (.start (ProcessBuilder. ^java.util.List ["sleep" "30"]))
+            session {:identity {:session-id "termination-fixture"
+                                :worker-id "test-worker"}
+                     :phase (atom :active)
+                     :termination (atom {:status :pending})
+                     :process-termination (atom nil)
+                     :admitted? false :process process
+                     :channel channel :listener listener :socket-dir dir}]
+        (try
+          (f session)
+          (finally
+            (.close channel)
+            (.close listener)
+            (when (.isAlive process)
+              (.destroyForcibly process)
+              (.waitFor process 5 TimeUnit/SECONDS))))))))
+
+(deftest verified-termination-requires-process-and-transport-cleanup
+  (with-termination-fixture
+    (fn [session]
+      (let [runtime-ns (find-ns 'shard.runtime.jvm-session)
+            cleanup (ns-resolve runtime-ns 'cleanup-socket!)
+            stop-child (ns-resolve runtime-ns 'stop-child!)
+            poison-after (ns-resolve runtime-ns 'poison-after-failure!)
+            abort (ns-resolve runtime-ns 'abort!)
+            evidence (ns-resolve runtime-ns 'termination-evidence)
+            original (ex-info "Original response timeout" {:reason :response-timeout})
+            refusal (ex-info "Cannot remove control directory" {:reason :test-cleanup})]
+        (is (nil? (evidence session)))
+        (let [error (try
+                      (with-redefs-fn {cleanup (fn [_] (throw refusal))}
+                        (fn [] (poison-after session original)))
+                      nil
+                      (catch Throwable t t))]
+          (is (identical? refusal error))
+          (is (some #(identical? original %) (.getSuppressed ^Throwable error))))
+        (is (= :poisoned @(:phase session)))
+        (is (not (.isAlive ^Process (:process session))))
+        (is (= :unverified (:status @(:termination session))))
+        (is (nil? (evidence session)))
+        (is (some? @(:process-termination session)))
+        (is (not (.isOpen ^java.nio.channels.Channel (:channel session))))
+        (is (not (.isOpen ^java.nio.channels.Channel (:listener session))))
+        (with-redefs-fn
+          {stop-child (fn [& _] (throw (ex-info "Must not signal extinct group" {})))}
+          (fn []
+            (abort session)
+            (let [proof (evidence session)]
+              (is (= :verified (:status proof)))
+              (is (= :test-child (:scope proof)))
+              (is (= "termination-fixture" (:session-id proof)))
+              (is (not (Files/exists (:socket-dir session) no-follow)))
+              (abort session)
+              (is (= proof (evidence session))))))))))
+
+(deftest dead-wrapper-with-unverified-live-group-refuses-signalling
+  (with-termination-fixture
+    (fn [session]
+      (let [runtime-ns (find-ns 'shard.runtime.jvm-session)
+            members (ns-resolve runtime-ns 'group-members!)
+            signal (ns-resolve runtime-ns 'signal-group!)
+            abort (ns-resolve runtime-ns 'abort!)
+            evidence (ns-resolve runtime-ns 'termination-evidence)
+            process (:process session)
+            admitted (assoc session :admitted? true :process-group (.pid ^Process process))
+            signals (atom [])]
+        (.destroyForcibly ^Process process)
+        (is (.waitFor ^Process process 5 TimeUnit/SECONDS))
+        (with-redefs-fn
+          {members (fn [_] [{:pid 12345}])
+           signal (fn [& args] (swap! signals conj args))}
+          (fn []
+            (is (thrown? Exception (abort admitted)))))
+        (is (= [] @signals))
+        (is (= :poisoned @(:phase admitted)))
+        (is (= :unverified (:status @(:termination admitted))))
+        (is (nil? (evidence admitted)))
+        (is (nil? @(:process-termination admitted)))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
