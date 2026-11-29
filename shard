@@ -1096,6 +1096,78 @@
     (jvm-session/stop! session)
     (jvm-session/abort! session)))
 
+(declare source-revision!)
+
+(defn- replace-owned-jvm-session!
+  "Admit a new session only after the old owned session has verified forced
+  teardown. This is an admission operation, not a retry or claim operation.
+  The caller must retain the originally admitted Git head and use the
+  returned worker identity and environment for subsequent job receipts."
+  [run workspace manifest runtime previous worker-id expected-head]
+  (locking active-jvm-session
+    (require! (not @worker-interrupted?)
+              "Worker interrupted before replacement admission")
+    (require! (and (= :persistent-jvm (runtime-execution manifest runtime))
+                   (identical? previous @active-jvm-session)
+                   (true? (:admitted? previous))
+                   (= :poisoned @(:phase previous))
+                   (= worker-id (get-in previous [:identity :worker-id])))
+              "Replacement requires the owned poisoned JVM session")
+    (let [proof (jvm-session/termination-evidence previous)]
+      (require! (and (= :verified (:status proof))
+                     (= :forced (:mode proof))
+                     (= :admitted-process-group (:scope proof))
+                     (= (:identity previous)
+                        (select-keys proof [:session-id :worker-id :runtime-fingerprint]))
+                     (integer? (:process-group proof))
+                     (pos? (:process-group proof))
+                     (= (:process-group previous) (:process-group proof) (:pid proof)))
+                "Replacement requires verified admitted JVM termination"))
+    ;; Reuse the exclusively owned clone, not its previous private home,
+    ;; cache or temp trees. Do not reset, delete or repair application files.
+    (require! (and (string? expected-head)
+                   (re-matches #"[a-f0-9]{40,64}" expected-head)
+                   (= expected-head (source-revision! workspace)))
+              "Replacement workspace source revision changed")
+    (sandbox-preflight! workspace)
+    (let [next-id (str (UUID/randomUUID))
+          _ (require! (not= worker-id next-id) "Replacement identity collision")
+          _ (require! (not (Files/exists (.toPath (io/file workspace ".ygg"
+                                                           "shard-worker-env" next-id))
+                                         worker-env-no-follow))
+                      "Replacement private environment already exists")
+          env (create-worker-environment! workspace next-id)
+          _ (read-only-cache-mounts env)
+          _ (require! (not @worker-interrupted?)
+                      "Worker interrupted before replacement launch")
+          session (start-admitted-jvm-session! run workspace manifest runtime env next-id)]
+      ;; Publish ownership before inspecting the new handle or checking
+      ;; interruption again; the shutdown hook must never lose a live JVM.
+      (reset! active-jvm-session session)
+      (try
+        (require! (and (true? (:admitted? session))
+                       (= :active @(:phase session))
+                       (= next-id (get-in session [:identity :worker-id]))
+                       (string? (get-in session [:identity :session-id]))
+                       (not= (get-in previous [:identity :session-id])
+                             (get-in session [:identity :session-id])))
+                  "Replacement JVM admission returned an invalid session")
+        (require! (not @worker-interrupted?)
+                  "Worker interrupted during replacement admission")
+        (println "SHARD JVM REPLACEMENT ADMITTED" worker-id "->" next-id)
+        (flush)
+        {:session session :worker-id next-id :worker-env env}
+        (catch Throwable original
+          ;; Do not leave a rejected replacement running. Keep its handle
+          ;; published if cleanup fails, for the worker's shutdown hook.
+          (try
+            (jvm-session/abort! session)
+            (catch Throwable teardown
+              (when-not (identical? teardown original)
+                (.addSuppressed teardown original))
+              (throw teardown)))
+          (throw original))))))
+
 (defn- worker!
   ([run-path workspace-path runtime-name max-idle schedule-index]
    (worker! run-path workspace-path runtime-name max-idle schedule-index nil))
@@ -3051,10 +3123,13 @@
             #(worker! run-dir workspace runtime idle-ms stack-index)
             (fn []
               (reset! worker-interrupted? true)
-              (when-let [session @active-jvm-session]
-                (binding [*out* *err*]
-                  (println "SHARD WORKER INTERRUPTED; aborting admitted JVM session"))
-                (jvm-session/abort! session))
+              ;; Serialize shutdown with replacement admission. The flag is
+              ;; set before waiting, so admission checks observe cancellation.
+              (locking active-jvm-session
+                (when-let [session @active-jvm-session]
+                  (binding [*out* *err*]
+                    (println "SHARD WORKER INTERRUPTED; aborting admitted JVM session"))
+                  (jvm-session/abort! session)))
               (when-let [^Process p @active-job-process]
                 (binding [*out* *err*]
                   (println "SHARD WORKER INTERRUPTED; terminating test session"

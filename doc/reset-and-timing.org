@@ -262,6 +262,35 @@ admission and worker continuation are later changes; a timeout still fails
 the worker. Regressions exercise real child exit, cleanup failure, preserved
 causes, idempotent retry, and refusal to signal an unverified live group.
 
+* Replacement JVM admission boundary
+
+A host-local replacement operation is now available to the worker lifecycle.
+It accepts only the currently owned poisoned persistent JVM and forced
+termination evidence bound to that admitted session, worker, runtime
+fingerprint and process group. Test-child evidence and stale or mismatched
+session handles cannot authorize replacement. The caller must supply the
+originally admitted Git head; the existing source revision and cleanliness
+check must succeed before a new sandbox preflight.
+
+Replacement uses the same exclusively owned clone but creates a new worker
+UUID, private home, cache, temporary and control directories, staged runtime
+source and session log paths. It performs the ordinary native admission and
+handshake, never falling back to a subprocess. The replacement handle is
+published before post-admission checks. Admission and the shutdown hook
+serialize on the owned-session slot; cancellation is checked before and
+after launch. A rejected new session is aborted and its handle retained
+if cleanup fails.
+
+This operation does not claim, retry, or complete any job. The caller must
+use the returned session, worker identity and environment for future
+receipts. Existing workers do not invoke it yet: timeout receipt publication,
+claim-loop continuation and final ownership cleanup are the next revision.
+A Git cleanliness check is not a pristine-clone proof: ignored files and
+existing writable project artifacts can remain, as with ordinary sequential
+jobs. No application files are deleted or reset. Regressions cover missing
+or mismatched proof, changed source revision, failed launch, interruption,
+fresh identities and no claim or receipt mutations.
+
 * Regression checks
 
 #+begin_src sh

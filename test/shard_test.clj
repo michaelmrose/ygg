@@ -3738,6 +3738,101 @@ sys.exit(2)")
         (is (nil? (evidence admitted)))
         (is (nil? @(:process-termination admitted)))))))
 
+(deftest replacement-jvm-admission-requires-owned-verified-termination
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            vars (owned-session-vars embedded)
+            replace-session (ns-resolve ns 'replace-owned-jvm-session!)
+            source-revision (ns-resolve ns 'source-revision!)
+            active @(:active vars)
+            interrupted @(ns-resolve ns 'worker-interrupted?)
+            head (apply str (repeat 40 "a"))
+            old-id "old-worker"
+            identity {:worker-id old-id :session-id "old-session"
+                      :runtime-fingerprint (apply str (repeat 64 "b"))}
+            proof (merge identity {:status :verified :mode :forced
+                                   :scope :admitted-process-group
+                                   :pid 12345 :process-group 12345})
+            previous {:identity identity :phase (atom :poisoned)
+                      :admitted? true :process-group 12345
+                      :termination (atom proof)}
+            launches (atom [])
+            aborted (atom [])
+            action (atom :success)
+            revision (atom head)
+            runtime (owned-persistent-runtime! fx)]
+        (enumerate-persistent! fx runtime [(persistent-job "a" "shard.replacement-test")])
+        (let [manifest (read-manifest fx)
+              replace! #(replace-session (:run fx) (:workspace fx) manifest
+                                         :jvm previous old-id head)]
+          (try
+            (reset! active previous)
+            (with-redefs-fn
+              {(:preflight embedded) (fn [_] true)
+               source-revision (fn [_] @revision)
+               (:start vars)
+               (fn [opts]
+                 (swap! launches conj opts)
+                 (case @action
+                   :fail (throw (ex-info "Replacement launch refused" {}))
+                   :interrupt (reset! interrupted true)
+                   nil)
+                 {:admitted? true :phase (atom :active)
+                  :identity {:worker-id (:worker-id opts)
+                             :session-id "new-session"
+                             :runtime-fingerprint (:runtime-fingerprint opts)}})
+               (:abort vars)
+               (fn [session]
+                 (swap! aborted conj session)
+                 (reset! (:phase session) :poisoned))}
+              (fn []
+                (doseq [bad [nil
+                             (assoc proof :scope :test-child)
+                             (assoc proof :worker-id "wrong")
+                             (assoc proof :pid 54321)]]
+                  (reset! (:termination previous) bad)
+                  (is (thrown? Exception (replace!)))
+                  (is (identical? previous @active)))
+                (reset! (:termination previous) proof)
+                (reset! (:phase previous) :active)
+                (is (thrown? Exception (replace!)))
+                (reset! (:phase previous) :poisoned)
+                (reset! revision (apply str (repeat 40 "c")))
+                (is (thrown? Exception (replace!)))
+                (reset! revision head)
+                (reset! interrupted true)
+                (is (thrown? Exception (replace!)))
+                (reset! interrupted false)
+                (is (empty? @launches))
+                (reset! action :fail)
+                (is (thrown? Exception (replace!)))
+                (is (identical? previous @active))
+                (reset! action :interrupt)
+                (is (thrown? Exception (replace!)))
+                (is (= 1 (count @aborted)))
+                (is (identical? (first @aborted) @active))
+                (reset! interrupted false)
+                (reset! active previous)
+                (reset! action :success)
+                (let [{:keys [session worker-id worker-env]} (replace!)
+                      opts (last @launches)]
+                  (is (identical? session @active))
+                  (is (not= old-id worker-id))
+                  (is (= worker-id (:worker-id opts)))
+                  (is (= worker-env (get-in opts [:admission :worker-env])))
+                  (is (str/ends-with? (get worker-env "SHARD_WORKER_ENV_ROOT") worker-id))
+                  (is (str/ends-with? (:stdout-file opts)
+                                      (str "jvm-" worker-id ".stdout.log")))
+                  (is (= 3 (count (distinct (map :worker-id @launches)))))
+                  (is (= 3 (count (distinct (map :control-dir @launches)))))
+                  (is (empty? (claimed-ids fx)))
+                  (is (empty? (results fx))))))
+            (finally
+              (reset! active nil)
+              (reset! interrupted false))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
