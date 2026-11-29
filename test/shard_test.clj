@@ -4247,7 +4247,7 @@ sys.exit(2)")
             (.destroyForcibly process)
             (.waitFor process 5 TimeUnit/SECONDS)))))))
 
-(deftest adaptive-timeout-cli-parses-without-enabling-execution
+(deftest adaptive-timeout-cli-parses-with-soft-execution-gated
   (let [embedded (persistent-shard-namespace!)
         ns (-> (:worker embedded) meta :ns)
         parse (ns-resolve ns 'parse-run-options!)
@@ -4275,10 +4275,90 @@ sys.exit(2)")
                   ["--timeout-factor" "2" "--timeout-factor" "3" "--soft-timeout" "5m"]
                   ["--scope" "jvm" "--namespace" "model" "--timeout" "5m"]]]
       (is (thrown? Exception (parse (into ["--workers" "1"] args))) (pr-str args)))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Hard timeout overrides are not enabled yet"
-                          (run (parse ["--workers" "1" "--timeout" "15m"]))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Adaptive soft timeouts are not enabled yet"
                           (run (parse ["--workers" "1" "--soft-timeout" "5m"]))))))
+
+(deftest hard-timeout-override-is-bound-to-validated-inventory
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            n (-> (:worker embedded) meta :ns)
+            discover (ns-resolve n 'run-inventory!)
+            prepare (ns-resolve n 'prepare-run-plan!)
+            manifest! (ns-resolve n 'inventory-manifest!)
+            publish (ns-resolve n 'publish!)
+            read-manifest (ns-resolve n 'read-manifest!)
+            job-a (assoc (job "a" ["true"]) :timeout-ms 2000)
+            job-b (assoc (job "b" ["true"] ["a"]) :timeout-ms 3000)
+            input {:jobs [job-a job-b]}
+            root (:project fx)
+            opts {:workers 1 :inventory-command ["fixture"]}
+            head (apply str (repeat 40 "a"))
+            prepare-input (fn [inventory options]
+                            (with-redefs-fn {discover (fn [& _] inventory)}
+                              (fn [] (prepare root head options false))))
+            original (prepare-input input opts)
+            overridden (prepare-input input (assoc opts :hard-timeout-ms 2500))
+            status {:snapshot-guid "test-snapshot"}
+            original-manifest (manifest! root head status (:inventory original))
+            effective-manifest (manifest! root head status (:inventory overridden))]
+        (is (= input (:inventory original)))
+        (is (not (contains? original :hard-timeout-override-ms)))
+        (is (= {"a" 2000 "b" 3000} (:declared-timeouts-ms overridden)))
+        (is (= 2500 (:hard-timeout-override-ms overridden)))
+        (is (= [2500 2500] (mapv :timeout-ms (:jobs effective-manifest))))
+        (is (= (mapv #(dissoc % :timeout-ms) (:jobs original-manifest))
+               (mapv #(dissoc % :timeout-ms) (:jobs effective-manifest))))
+        (is (not= (:inventory-sha256 original-manifest)
+                  (:inventory-sha256 effective-manifest)))
+        (publish (:run fx) effective-manifest)
+        (is (= effective-manifest (read-manifest (:run fx))))
+        (doseq [invalid [nil 0 -1 86400001 "15m"]]
+          (is (thrown? Exception
+                       (prepare-input input (assoc opts :hard-timeout-ms invalid)))))
+        (is (thrown? Exception
+                     (prepare-input {:jobs [(dissoc job-a :timeout-ms)]}
+                                    (assoc opts :hard-timeout-ms 2500))))
+        (is (= [9000 9000]
+               (mapv :timeout-ms
+                     (get-in (prepare-input input (assoc opts :hard-timeout-ms 9000))
+                             [:inventory :jobs]))))
+        (is (= [1 1]
+               (mapv :timeout-ms
+                     (get-in (prepare-input input (assoc opts :hard-timeout-ms 1))
+                             [:inventory :jobs]))))))))
+
+(deftest hard-timeout-override-terminates-subprocess-and-retains-run-evidence
+  (with-fixture
+    (fn [fx]
+      (git-project! fx [(assoc (job "a-slow" ["sh" "-c" "sleep 60"])
+                              :timeout-ms 120000)
+                        (assoc (job "b-dependent" ["true"] ["a-slow"])
+                               :timeout-ms 120000)
+                        (assoc (job "c-independent" ["true"])
+                               :timeout-ms 120000)])
+      (let [env (ygg-shim! fx)
+            r (exec! (:project fx)
+                     [(:bb fx) (:shard fx) "run" "--workers" "1"
+                      "--timeout" "2s" "--inventory" (:bb fx) "inventory.clj"]
+                     env 45000)
+            run (file (:project fx) ".ygg" "runs" "run-fixed-mock-run")
+            report-result (report (assoc fx :run run))
+            entries (into {} (map (juxt :id identity)) (get-in report-result [:edn :jobs]))
+            source (edn/read-string (slurp (file run "source.edn")))
+            manifest (edn/read-string (slurp (file run "jobs.edn")))]
+        (is (= 1 (:exit r)) (:out r))
+        (is (str/includes? (:out r) "SHARD HARD TIMEOUT OVERRIDE 2000 ms for 3 jobs"))
+        (is (str/includes? (:out r) "SHARD CLEANED"))
+        (is (= :fail (get-in report-result [:edn :overall])))
+        (is (= 2000 (:hard-timeout-override-ms source)))
+        (is (= {"a-slow" 120000 "b-dependent" 120000 "c-independent" 120000}
+               (:declared-timeouts-ms source)))
+        (is (= [2000 2000 2000] (mapv :timeout-ms (:jobs manifest))))
+        (is (= :timed-out (get-in entries ["a-slow" :status])))
+        (is (= 2000 (get-in entries ["a-slow" :start-evidence :timeout-ms])))
+        (is (= :blocked (get-in entries ["b-dependent" :status])))
+        (is (= :passed (get-in entries ["c-independent" :status])))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]

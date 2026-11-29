@@ -996,9 +996,9 @@
            "  --run RUN  Published run name (run-...) or absolute path inside"
            "             ROOT/.ygg/runs/; defaults to the safe latest symlink."
            "  -n N       Clone count for create or worker count for namespace selection."
-           "  Timeout options for test selection (not enabled yet; forwarded to Shard):"
-           "  --timeout DURATION       Hard deadline override, e.g. 15m."
-           "  --soft-timeout DURATION  Minimum adaptive prompt time, e.g. 5m."
+           "  Timeout options for test selection (forwarded to Shard):"
+           "  --timeout DURATION       Override every selected job's hard deadline, e.g. 15m."
+           "  --soft-timeout DURATION  Minimum adaptive prompt time (not enabled yet)."
            "  --timeout-factor FACTOR  Decimal multiplier > 1; default 2."
            "  --edn      Available only for status and report."
            "  --summary  Compact timeline, without per-job listings."
@@ -1039,7 +1039,7 @@
                 (recur (nnext xs) (assoc parsed :n n))))
           (#{"--timeout" "--soft-timeout" "--timeout-factor"} x)
           ;; Preserve raw values; the version-matched Shard coordinator owns
-          ;; semantic validation and refuses flags until enforcement exists.
+          ;; semantic validation and the availability of execution policies.
           (do (when (or (nil? (second xs))
                         (str/starts-with? (second xs) "-")
                         (contains? (:timeout-args parsed {}) x))

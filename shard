@@ -3165,15 +3165,35 @@
                     :else discovered)
         _ (when prepared? (verify-prepared-jobs! (:jobs inventory)))
         provisional-status {:snapshot-guid "pending-source-snapshot"}
-        manifest (inventory-manifest! root head provisional-status inventory)
+        ;; Validate the repository's original deadlines before replacing them.
+        ;; In particular, an override must not mask an absent or invalid
+        ;; :timeout-ms or otherwise repair a malformed inventory.
+        declared-manifest (inventory-manifest! root head provisional-status inventory)
+        override (:hard-timeout-ms opts)
+        _ (when (contains? opts :hard-timeout-ms)
+            (require! (and (integer? override)
+                           (<= 1 override timeout-policy/max-duration-ms))
+                      "Invalid hard timeout override"))
+        effective-inventory (if override
+                              (assoc inventory :jobs
+                                     (mapv #(assoc % :timeout-ms override)
+                                           (:jobs declared-manifest)))
+                              inventory)
+        manifest (if override
+                   (inventory-manifest! root head provisional-status effective-inventory)
+                   declared-manifest)
         virtual-clones (mapv (fn [i] {:mountpoint
                                       (str (io/file root ".ygg" "workers" (str i)))})
                              (range 1 (inc (:workers opts))))
         data (scheduling-data root (:jobs manifest))
         specs (worker-specs virtual-clones (:jobs manifest) (:estimated data))
         schedule (prepare-schedule root manifest specs data)]
-    {:inventory inventory :schedule schedule :job-count (count (:jobs manifest))
-     :selection (:selection inventory)}))
+    (cond-> {:inventory effective-inventory :schedule schedule
+             :job-count (count (:jobs manifest)) :selection (:selection inventory)}
+      override (assoc :hard-timeout-override-ms override
+                      :declared-timeouts-ms
+                      (into (sorted-map) (map (juxt :id :timeout-ms))
+                            (:jobs declared-manifest))))))
 
 (defn- preflight-once! [root head]
   (let [started (System/nanoTime)]
@@ -3210,8 +3230,6 @@
   ;; deadline override or advertise an unavailable intervention mechanism.
   (require! (not (contains? opts :soft-timeout-ms))
             "Adaptive soft timeouts are not enabled yet")
-  (require! (not (contains? opts :hard-timeout-ms))
-            "Hard timeout overrides are not enabled yet")
   (let [root (.getCanonicalFile (io/file (System/getProperty "user.dir")))
         _ (ensure-root-basket! root)]
     (with-run-lock! root
@@ -3246,6 +3264,9 @@
           (when-let [{:keys [requested resolved count]} (:selection preparation)]
             (println "SHARD NAMESPACE" requested "=>" resolved (str "(" count " jobs)")))
           (println "SHARD PREPARED" (:job-count preparation) "jobs")
+          (when-let [override (:hard-timeout-override-ms preparation)]
+            (println "SHARD HARD TIMEOUT OVERRIDE" override "ms"
+                     "for" (:job-count preparation) "jobs"))
           (flush)
           (sandbox-preflight! root)
           (println "SHARD SANDBOX READY" "bubblewrap net/pid/mount localhost")
@@ -3272,7 +3293,7 @@
                       (println "SHARD SCHEDULE" (name (:origin schedule))
                                "estimated-ms" (:estimated-makespan-ms schedule))
                       (spit (io/file run "source.edn")
-                            (canonical-edn {:format :shard/source :version 1
+                            (canonical-edn (cond-> {:format :shard/source :version 1
                                             :git-head head
                                             :preflight preflight
                                             :scope (when (and gesso? (not (:path opts)) (not (:namespace opts)))
@@ -3282,7 +3303,12 @@
                                             :ygg-run-id (:run-id status)
                                             :ygg-snapshot (:snapshot status)
                                             :inventory-sha256 (:inventory-sha256 manifest)
-                                            :clones clones}))
+                                            :clones clones}
+                                             (:hard-timeout-override-ms preparation)
+                                             (assoc :hard-timeout-override-ms
+                                                    (:hard-timeout-override-ms preparation)
+                                                    :declared-timeouts-ms
+                                                    (:declared-timeouts-ms preparation)))))
                       (publish-latest-run! run)
                       (println "SHARD RUN" (.getPath run)
                                "JOBS" (count (:jobs manifest)))
@@ -3371,9 +3397,9 @@
       (if (= ["--help"] (vec (rest args)))
         (do (println "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH]")
             (println "       shard run --workers N [timeout options] --inventory COMMAND ARG ...")
-            (println "Timeout options (parsed but not enabled in this revision):")
-            (println "  --timeout DURATION       Hard deadline override (e.g. 15m)")
-            (println "  --soft-timeout DURATION  Minimum adaptive prompt time (e.g. 5m)")
+            (println "Timeout options:")
+            (println "  --timeout DURATION       Override every selected job's hard deadline (e.g. 15m)")
+            (println "  --soft-timeout DURATION  Minimum adaptive prompt time (not enabled yet)")
             (println "  --timeout-factor FACTOR  Decimal multiplier > 1 (default 2)"))
         (run! (parse-run-options! (rest args))))
 

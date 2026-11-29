@@ -457,3 +457,27 @@ Existing invocations remain unchanged. Revision 2 will enable the hard
 override; soft intervention remains gated until its full lifecycle exists.
 No project-specific wrapper or Gesso changes are included. New pure and
 CLI regressions require Babashka execution on a configured host.
+
+* Adaptive timeout project — revision 2 of 12
+
+The hard timeout override is enabled for coordinated Shard runs. Validate
+the selected repository inventory before replacing any deadline; an override
+cannot repair invalid or missing repository configuration. Replace every
+selected job's :timeout-ms before scheduling and final manifest publication,
+whether it is a subprocess or persistent JVM job. This is a replacement,
+not a cap: a longer override may extend a shorter repository deadline.
+The effective jobs.edn digest binds all subsequent execution, start records,
+timeout evidence and dependency liveness to the same effective deadline.
+When omitted, the original inventory and its ordinary behavior are unchanged.
+
+The startup log announces the override, and source.edn records both the
+override and the selected jobs' original declared deadlines. No historical
+receipts or project files are rewritten. Exactly-once repository preflight
+and inventory discovery are not themselves subject to job deadlines.
+Standalone worker/enumerate commands still consume their declared manifest;
+only coordinated run accepts the override. Soft timeout flags still refuse
+execution before mutation. Regression coverage checks shorter and longer
+overrides, unchanged defaults, invalid declarations, manifest identity and
+subprocess timeout/blocked-dependent/independent continuation with fake ZFS.
+The Gesso bb wrapper must separately forward these options; that is outside
+this repository's scope. Native Babashka verification remains outstanding.
