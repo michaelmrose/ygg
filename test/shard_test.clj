@@ -4360,6 +4360,72 @@ sys.exit(2)")
         (is (= :blocked (get-in entries ["b-dependent" :status])))
         (is (= :passed (get-in entries ["c-independent" :status])))))))
 
+(deftest adaptive-history-selects-most-recent-compatible-normal-receipt
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            n (-> (:worker embedded) meta :ns)
+            history-reader (ns-resolve n 'recent-run-data)
+            baseline (ns-resolve n 'latest-normal-executions)
+            schedule-data (ns-resolve n 'scheduling-data)
+            prepare (ns-resolve n 'prepare-run-plan!)
+            discover (ns-resolve n 'run-inventory!)
+            a (job "a" ["true"])
+            b (job "b" ["true"])
+            c (job "c" ["true"])
+            d (job "d" ["true"])
+            e (job "e" ["true"])
+            jobs [a b c d e]
+            root (:project fx)
+            seed (fn [ordinal js observations]
+                   (seed-schedule-history-run! fx ordinal js observations))
+            normal (fn [ms] {:status :passed :duration-ms ms})
+            first-run (seed 1 [a b] {"a" (normal 120000) "b" (normal 9000)})
+            ;; This run remains incomplete, but its completed failure is
+            ;; legitimate measurement evidence. The missing c stays unknown.
+            later (seed 2 [a c] {"a" {:status :failed :duration-ms 180000}})
+            _ (seed 3 [a d] {"a" {:status :timed-out :duration-ms 1800000}
+                              "d" {:status :timed-out :duration-ms 1800000}})
+            _ (seed 4 [(assoc a :unit {:type :different})] {"a" (normal 1)})
+            invalid (seed 5 [a] {"a" (normal 2)})
+            _ (spit (file invalid "schedule.edn") "{}")
+            _ (seed 6 [b] {"b" (normal 0)})
+            older-completion (seed 7 [a] {"a" (normal 10)})
+            receipt (file older-completion "results" "a.edn")
+            _ (spit receipt (pr-str (assoc (edn/read-string (slurp receipt))
+                                          :completed-at "2026-10-28T00:00:00Z")))
+            _ (enumerate! fx jobs)
+            manifest (read-manifest fx)
+            history (vec (history-reader root))
+            actual (baseline history manifest)
+            data (schedule-data root jobs)]
+        (is (= #{"a" "b"} (set (keys actual))))
+        (is (= 180000 (get-in actual ["a" :duration-ms])))
+        (is (= :failed (get-in actual ["a" :status])))
+        (is (= (.getName later) (get-in actual ["a" :run-id])))
+        (is (= "results/a.edn" (get-in actual ["a" :receipt])))
+        (is (= "report-test-worker" (get-in actual ["a" :worker-id])))
+        (is (= "2026-10-28T00:00:01Z" (get-in actual ["a" :completed-at])))
+        (is (= (:inventory-sha256 (edn/read-string (slurp (file later "jobs.edn"))))
+               (get-in actual ["a" :inventory-sha256])))
+        (is (= 0 (get-in actual ["b" :duration-ms]))
+            "A valid millisecond-resolution zero is not missing history")
+        (is (= actual (baseline (reverse history) manifest)))
+        (is (= {} (baseline [] manifest)))
+        (is (= {} (baseline [(assoc (first history) :baseline-source? false)] manifest)))
+        (is (= {} (baseline history (assoc manifest :jobs
+                                             [(assoc a :runtime :node)]))))
+        (is (= {} (baseline history (assoc-in (assoc manifest :jobs [a])
+                                                [:runtimes :jvm :execution] :persistent-jvm))))
+        (is (= 1800000 (get-in data [:estimated "a"]))
+            "Historical timeout still affects scheduling but not the adaptive baseline")
+        (is (every? #(pos? (get-in data [:estimated %])) ["c" "d" "e"]))
+        (let [plan (with-redefs-fn {discover (fn [& _] {:jobs jobs})}
+                     (fn [] (prepare root (apply str (repeat 40 "a"))
+                                     {:workers 1 :inventory-command ["fixture"]} false)))]
+          (is (= actual (:latest-normal-executions plan))))
+        (is (exists? first-run))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

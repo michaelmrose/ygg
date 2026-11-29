@@ -481,3 +481,33 @@ overrides, unchanged defaults, invalid declarations, manifest identity and
 subprocess timeout/blocked-dependent/independent continuation with fake ZFS.
 The Gesso bb wrapper must separately forward these options; that is outside
 this repository's scope. Native Babashka verification remains outstanding.
+
+* Adaptive timeout project — revision 3 of 12
+
+Run preparation now computes :latest-normal-executions independently of
+:estimated-ms and timeout-risk scheduling. Reuse the existing validated
+bounded history scan (64 directories); neither a fallback estimate nor a
+non-normal receipt becomes an adaptive baseline. Valid passed and failed
+receipts from incomplete runs remain eligible. A measured zero milliseconds
+is eligible because receipt validation allows nonnegative measured durations;
+it will still be constrained by the minimum prompt duration. Missing history
+is represented by an absent job key, not a fabricated measurement.
+
+Match stable job ID, runtime key, unit descriptor and runtime execution
+mode. Do not require an identical Git revision, command argv, declared
+hard timeout or runtime fingerprint: ordinary source and test edits should
+not erase useful measurements. Changes to the semantic unit or execution
+mode do invalidate compatibility. Compare actual completion instants;
+resolve ties deterministically by run directory name. Retain source run
+name, inventory digest, receipt-relative path, job/runtime/unit identity,
+worker ID, completion time, status and measured duration. Internal report
+metadata carries the identity already validated by the reporter without
+changing its serialized EDN schema. Baselines require ordinary manifest and
+schedule files, not symlinks. Scheduling estimates and sample eligibility
+remain unchanged. The baseline map is preparatory only; no soft prompts
+or published soft policy exist yet.
+
+Regression coverage exercises scoped/incomplete history, a timeout after
+normal completion, incompatible identity/mode, invalid history, timestamp
+ordering, tie-breaking, zero durations and unknown jobs. Babashka execution
+remains outstanding.

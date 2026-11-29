@@ -1808,14 +1808,23 @@
                     (not (and done? clean?)) :incomplete
                     (= (get counts :passed) (count jobs)) :pass
                     :else :fail)]
-      {:format :shard/report :version 1
-       :inventory-sha256 (:inventory-sha256 manifest)
-       :total (count jobs) :completed completed
-       :overall overall :counts counts
-       :unpublished (:unpublished artifacts)
-       :jobs entries
-       :jvm-timing (when include-timing?
-                     (jvm-timing-summary! run jobs results))}))))
+      (with-meta
+        {:format :shard/report :version 1
+         :inventory-sha256 (:inventory-sha256 manifest)
+         :total (count jobs) :completed completed
+         :overall overall :counts counts
+         :unpublished (:unpublished artifacts)
+         :jobs entries
+         :jvm-timing (when include-timing?
+                       (jvm-timing-summary! run jobs results))}
+        ;; Internal only: do not change the public EDN report schema. The
+        ;; history reader can compare stable identities without re-reading
+        ;; the manifest or tying observations to an exact Git revision.
+        {:job-identities
+         (into {} (map (fn [{:keys [id runtime unit]}]
+                         [id {:runtime runtime :unit unit
+                              :execution (runtime-execution manifest runtime)}]))
+               jobs)})))))
 
 ;; The human summary is derived entirely from already validated immutable
 ;; receipts. It never treats the scheduling preference as actual ownership.
@@ -2272,13 +2281,69 @@
                              (= 1 (:version schedule))
                              (= (:inventory-sha256 report)
                                 (:inventory-sha256 schedule)))
-                    {:schedule schedule :report report}))
+                    {:schedule schedule :report report
+                     :run-id (.getName dir)
+                     ;; Retain the existing scheduling history behavior.
+                     ;; For adaptive decisions require ordinary source files,
+                     ;; not manifests/schedules reached through symlinks.
+                     :baseline-source? (and (Files/isRegularFile
+                                               (.toPath (io/file dir "jobs.edn")) no-follow)
+                                            (Files/isRegularFile
+                                               (.toPath (io/file dir "schedule.edn")) no-follow))}))
                 (catch Exception _ nil))))
           (->> (or (.listFiles runs) [])
                (filter #(and (.isDirectory ^java.io.File %)
                              (not (Files/isSymbolicLink (.toPath ^java.io.File %)))))
                (sort-by #(.getName ^java.io.File %) #(compare %2 %1))
                (take duration-history-scan-limit)))))
+
+(defn- latest-normal-executions
+  "Most recent validated normal completion per compatible selected job.
+  Independent of the rolling scheduling estimator and its fallback."
+  [history manifest]
+  (let [identities (into {} (map (fn [{:keys [id runtime unit]}]
+                                  [id {:runtime runtime :unit unit
+                                       :execution (runtime-execution manifest runtime)}]))
+                         (:jobs manifest))]
+    (reduce
+      (fn [baselines {:keys [report run-id baseline-source?]}]
+        (if-not (and baseline-source?
+                     (string? run-id) (re-matches id-pattern run-id))
+          baselines
+          (reduce
+            (fn [acc {:keys [id runtime status duration-ms completed-at worker-id
+                             execution-outcome timeout-evidence]}]
+              (let [identity (get identities id)]
+                (if-not (and identity
+                             (= identity (get-in (meta report) [:job-identities id]))
+                             (= runtime (:runtime identity))
+                             (#{:passed :failed} status)
+                             (= :completed execution-outcome)
+                             (nil? timeout-evidence)
+                             (integer? duration-ms) (<= 0 duration-ms)
+                             (string? completed-at) (string? worker-id)
+                             (not (str/blank? worker-id)))
+                  acc
+                  (let [prior (get acc id)
+                        ;; Compare actual completion instants, not run-start
+                        ;; directory order. Equal timestamps have a stable
+                        ;; tie-break independent of scan iteration order.
+                        rank [(Instant/parse completed-at) run-id]
+                        prior-rank (when prior
+                                     [(Instant/parse (:completed-at prior))
+                                      (:run-id prior)])]
+                    (if (or (nil? prior) (pos? (compare rank prior-rank)))
+                      (assoc acc id
+                             {:run-id run-id
+                              :inventory-sha256 (:inventory-sha256 report)
+                              :receipt (str "results/" id ".edn")
+                              :job-id id :runtime runtime :unit (:unit identity)
+                              :execution (:execution identity)
+                              :worker-id worker-id :completed-at completed-at
+                              :status status :duration-ms duration-ms})
+                      acc)))))
+            baselines (:jobs report))))
+      {} history)))
 
 (defn- duration-observation
   "Only validated report evidence is eligible. A timeout is a conservative
@@ -3189,7 +3254,8 @@
         specs (worker-specs virtual-clones (:jobs manifest) (:estimated data))
         schedule (prepare-schedule root manifest specs data)]
     (cond-> {:inventory effective-inventory :schedule schedule
-             :job-count (count (:jobs manifest)) :selection (:selection inventory)}
+             :job-count (count (:jobs manifest)) :selection (:selection inventory)
+             :latest-normal-executions (latest-normal-executions (:history data) manifest)}
       override (assoc :hard-timeout-override-ms override
                       :declared-timeouts-ms
                       (into (sorted-map) (map (juxt :id :timeout-ms))
