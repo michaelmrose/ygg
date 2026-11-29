@@ -1,0 +1,176 @@
+(ns shard.job-abort
+  "Job-local abort request and decision protocol. The worker owns the
+  terminal decision; neither request nor acknowledgement proves teardown."
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [shard.prompt-broker :as broker])
+  (:import [java.io PushbackReader StringReader]
+           [java.nio.file Files LinkOption FileAlreadyExistsException]
+           [java.time Instant]
+           [java.util UUID]))
+
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private binding-keys
+  #{:inventory-sha256 :id :runtime :worker-id :started-at :timeout-ms})
+
+(defn- refuse! [message data]
+  (throw (ex-info message data)))
+
+(defn- instant? [value]
+  (and (string? value)
+       (try (Instant/parse value) true (catch Exception _ false))))
+
+(defn- nonblank? [x] (and (string? x) (not (str/blank? x))))
+
+(defn valid-dispatch? [d]
+  (and (map? d)
+       (= binding-keys (set (keys d)))
+       (nonblank? (:inventory-sha256 d))
+       (string? (:id d))
+       (boolean (re-matches #"[A-Za-z0-9][A-Za-z0-9._-]{0,127}" (:id d)))
+       (keyword? (:runtime d))
+       (nonblank? (:worker-id d))
+       (instant? (:started-at d))
+       (integer? (:timeout-ms d))
+       (pos? (:timeout-ms d))))
+
+(defn valid-request? [r]
+  (and (map? r)
+       (= #{:format :version :dispatch :selection :requested-at} (set (keys r)))
+       (= :shard/job-abort-request (:format r))
+       (= 1 (:version r))
+       (valid-dispatch? (:dispatch r))
+       (integer? (:selection r))
+       (pos? (:selection r))
+       (instant? (:requested-at r))))
+
+(defn- checked-claim! [claim]
+  (let [p (.toPath (io/file claim))]
+    (when-not (Files/isDirectory p no-follow)
+      (refuse! "Unsafe or missing abort claim directory" {:claim (str claim)}))
+    p))
+
+(defn- read-artifact! [claim name]
+  (let [p (.resolve (checked-claim! claim) name)]
+    (when (Files/exists p no-follow)
+      (when-not (Files/isRegularFile p no-follow)
+        (refuse! "Unsafe job abort artifact" {:path (str p)}))
+      (when (> (Files/size p) 16384)
+        (refuse! "Oversized job abort artifact" {:path (str p)}))
+      (with-open [reader (PushbackReader. (StringReader. (slurp (.toFile p))))]
+        (let [value (edn/read {:eof ::eof} reader)]
+          (when (or (= ::eof value) (not= ::eof (edn/read {:eof ::eof} reader)))
+            (refuse! "Expected one EDN abort artifact" {:path (str p)}))
+          value)))))
+
+(defn- publish-once! [claim name value]
+  ;; The complete artifact becomes visible atomically and cannot replace an
+  ;; existing request or acknowledgement. All files live outside the clone.
+  (let [dir (checked-claim! claim)
+        dest (.resolve dir name)
+        tmp (.resolve dir (str "." name "." (UUID/randomUUID) ".tmp"))]
+    (try
+      (spit (.toFile tmp) (pr-str value))
+      (try
+        (Files/createLink dest tmp)
+        :published
+        (catch FileAlreadyExistsException _ :exists))
+      (finally (Files/deleteIfExists tmp)))))
+
+(defn read-request! [claim]
+  (when-some [r (read-artifact! claim "abort-request.edn")]
+    (when-not (valid-request? r)
+      (refuse! "Invalid job abort request" {:claim (str claim)}))
+    r))
+
+(defn publish-request!
+  "Coordinator-only, after checking the current validated soft crossing.
+  A repeated selection/dispatch is idempotent; a conflicting request cannot
+  replace the first one. Timestamps are descriptive, not deadline clocks."
+  [claim intent]
+  (let [r (assoc intent :format :shard/job-abort-request :version 1
+                        :requested-at (str (Instant/now)))]
+    (when-not (valid-request? r)
+      (refuse! "Invalid job abort intent" {:intent intent}))
+    (if (= :published (publish-once! claim "abort-request.edn" r))
+      {:status :published :request r}
+      (let [existing (read-request! claim)]
+        (if (= intent (select-keys existing [:dispatch :selection]))
+          {:status :duplicate :request existing}
+          {:status :conflict :request existing})))))
+
+(defn choose
+  "Pure worker-side arbitration using dispatch-relative monotonic nanoseconds.
+  completion-ns is nil unless a completion has already been observed, and is
+  the actual observed completion offset, not the time an answer was read.
+  A validated request must match both the active start and a soft crossing.
+  Worker interruption remains distinct and never becomes operator abort."
+  [dispatch crossing request {:keys [elapsed-ns completion-ns interrupted?]}]
+  (when-not (and (valid-dispatch? dispatch)
+                 (integer? elapsed-ns) (<= 0 elapsed-ns)
+                 (or (nil? completion-ns)
+                     (and (integer? completion-ns) (<= 0 completion-ns elapsed-ns))))
+    (refuse! "Invalid worker abort decision sample" {:dispatch dispatch}))
+  (let [hard-ns (*' 1000000 (:timeout-ms dispatch))
+        eligible? (and (valid-request? request)
+                       (= dispatch (:dispatch request))
+                       (= dispatch (broker/dispatch-ticket crossing))
+                       (integer? (:soft-deadline-ms crossing))
+                       (integer? (:elapsed-ms crossing))
+                       (<= 0 (:soft-deadline-ms crossing) (:elapsed-ms crossing))
+                       (< (:elapsed-ms crossing) (:timeout-ms dispatch))
+                       (<= (*' 1000000 (:elapsed-ms crossing)) elapsed-ns))
+        outcome (cond
+                  interrupted? :interrupted
+                  (and completion-ns (< completion-ns hard-ns)) :completed
+                  (>= elapsed-ns hard-ns) :timed-out
+                  eligible? :abort-accepted
+                  :else :pending)]
+    {:outcome outcome
+     :ack (when request
+            (case outcome
+              :abort-accepted :accepted
+              :pending :rejected
+              :interrupted :rejected
+              :already-terminal))}))
+
+(defn- acknowledge! [claim request dispatch sample choice]
+  (let [record {:format :shard/job-abort-ack :version 1
+                :request request :dispatch dispatch
+                :decision (:ack choice) :outcome (:outcome choice)
+                :elapsed-ns (:elapsed-ns sample)
+                :completion-ns (:completion-ns sample)
+                :decided-at (str (Instant/now))}]
+    (when-not (= :published (publish-once! claim "abort-ack.edn" record))
+      (let [existing (read-artifact! claim "abort-ack.edn")]
+        (when-not (= (dissoc existing :decided-at) (dissoc record :decided-at))
+          (refuse! "Conflicting job abort acknowledgement" {:claim (str claim)}))))
+    record))
+
+(defn decision-state []
+  ;; Exactly one worker wait loop owns this state for a single dispatch.
+  (atom {:terminal nil :request-handled? false}))
+
+(defn decide!
+  "Staged worker wait-loop seam. Read a request, then sample completion and
+  monotonic time AFTER the filesystem read. A terminal choice is latched;
+  later polls cannot reclassify an accepted abort as a timeout. A rejected
+  request is acknowledged once while normal execution continues. A malformed
+  artifact is an infrastructure error, never permission to abort. The caller
+  must provide an already validated soft crossing and a fresh sample, and
+  must perform verified teardown separately. Not yet connected to execution."
+  [state claim dispatch crossing sample!]
+  (locking state
+    (if-let [terminal (:terminal @state)]
+      terminal
+      (let [request (when-not (:request-handled? @state) (read-request! claim))
+            sample (sample!)
+            choice (choose dispatch crossing request sample)
+            terminal? (not= :pending (:outcome choice))]
+        (when request
+          (acknowledge! claim request dispatch sample choice)
+          (swap! state assoc :request-handled? true))
+        (when terminal?
+          (swap! state assoc :terminal choice))
+        choice))))

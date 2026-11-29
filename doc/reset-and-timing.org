@@ -654,3 +654,38 @@ The coordinator detects an actual console but passes intervention-ready?
 reader and readiness seam exercise the full staged lifecycle in tests.
 Optional diagnostics-only and ignore controls remain deferred. Native
 console behavior, Babashka execution and full acceptance remain open.
+
+* Adaptive timeout project — revision 9 of 12
+
+Added shard.job-abort, a separate job-local protocol; the JVM's existing
+worker-wide interruption flag is unchanged. The coordinator revalidates
+the current soft crossing and start binding before atomically publishing
+abort-request.edn in the claim. A repeat of the same selection/dispatch
+is idempotent, while a conflicting request cannot overwrite it. The
+worker seam validates the exact inventory, job, runtime, worker, start,
+effective hard deadline and observed crossing. It reads the request
+before asking the wait loop for a fresh monotonic completion/time sample.
+
+A single worker-owned decision state latches completion, deadline,
+interruption or accepted abort. An observed completion strictly before
+the hard deadline wins; otherwise the hard deadline wins at equality.
+A valid abort accepted earlier remains an abort even if subsequent
+teardown exceeds the deadline. Rejected stale identities are acknowledged
+once and leave execution pending. The immutable abort-ack.edn records
+the exact request, active dispatch, decision and sample. A malformed
+artifact is an infrastructure error, not authorization. A request
+published in the narrow interval after the final worker poll may lack a
+worker acknowledgement; the terminal receipt must win, and revision 11
+must account for this in reporting. Neither request nor acknowledgement
+is proof of termination, cleanup authority or a terminal result.
+
+The coordinator publisher is connected to the gated prompt intent seam.
+The worker decision function is deliberately not wired to native wait
+loops yet: revision 10 must supply fresh completion samples, preserve
+the accepted cause, perform verified group/session teardown, and
+continue independent jobs. The public feature remains gated and there
+is no new kill path in this revision. Revision 11 must validate and
+report abort artifacts and receipts. Added focused decision/protocol
+tests for identity mismatch, duplicates, conflicting requests, deadline
+equality, completion, interruption, stale acknowledgement and malformed
+evidence. Full Babashka and native acceptance remain outstanding.

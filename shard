@@ -25,7 +25,8 @@
          '[clojure.string :as str]
          '[shard.runtime.jvm-session :as jvm-session]
          '[shard.timeout-policy :as timeout-policy]
-         '[shard.prompt-broker :as prompt-broker])
+         '[shard.prompt-broker :as prompt-broker]
+         '[shard.job-abort :as job-abort])
 (import '[java.nio.file Files FileAlreadyExistsException LinkOption
           StandardCopyOption Path]
         '[java.nio.file.attribute FileAttribute PosixFilePermissions]
@@ -3199,6 +3200,22 @@
                     prompt-broker/dispatch-ticket))
          (not (terminal-job-artifact? run id)))))
 
+(defn- publish-bound-abort! [run manifest intent]
+  ;; The coordinator cannot terminate a job. It can only publish an intent
+  ;; for an exact still-current crossing; the worker decides using its clock.
+  (let [dispatch (:dispatch intent)
+        id (:id dispatch)
+        notice (when (job-abort/valid-dispatch? dispatch)
+                 (read-live-soft-notice! run manifest id))]
+    (cond
+      (= :terminal notice) {:status :already-terminal}
+      (or (not (map? notice))
+          (not= dispatch (prompt-broker/dispatch-ticket notice))
+          (not (current-soft-dispatch? run manifest dispatch)))
+      {:status :stale}
+      :else
+      (job-abort/publish-request! (io/file run "claims" id) intent))))
+
 (defn- emit-prompt-event! [event]
   (doseq [line (prompt-broker/event-lines event)]
     (println line))
@@ -3263,12 +3280,16 @@
                       ;; Fatal loss closes the broker through finally.
                       _ (when (and broker (empty? finished))
                           (let [now (System/nanoTime)]
-                            (prompt-broker/advance!
-                             broker now
-                             (prompt-broker/poll!
-                              broker now #(read-live-soft-notice! run manifest %))
-                             #(current-soft-dispatch? run manifest %)
-                             reader false emit-prompt-event!)))]
+                            (when-let [intent (prompt-broker/advance!
+                                               broker now
+                                               (prompt-broker/poll!
+                                                broker now #(read-live-soft-notice! run manifest %))
+                                               #(current-soft-dispatch? run manifest %)
+                                               reader false emit-prompt-event!)]
+                              (let [result (publish-bound-abort! run manifest intent)]
+                                (println "SHARD JOB ABORT REQUEST" (:selection intent)
+                                         (name (:status result)))
+                                (flush)))))]
                   (if (empty? finished)
                     (do (Thread/sleep 100)
                         (recur active exits phases retired))
