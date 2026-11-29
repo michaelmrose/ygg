@@ -311,12 +311,36 @@ unresolved and fails the worker. Successful replacement uses its new worker
 identity and environment for the next job and all subsequent receipts.
 Final teardown operates on the currently owned handle, not the initial JVM.
 
-This is worker-level continuation; coordinator-wide recovery and shutdown
-integration still need their own regression coverage. The old fatal behavior
+This is worker-level continuation; coordinator handling is described below.
+Shutdown and reset integration still need their own regression coverage. The old fatal behavior
 remains for ambiguous infrastructure failures. Git cleanliness is checked
 again at replacement, and ignored project artifacts may remain. A failure
 to establish the initial Git baseline disables recovery rather than changing
 the initial admission contract.
+
+* Coordinator distinguishes supervision from test outcomes
+
+Worker exit classification describes the worker process, not the status of
+its claimed tests. A zero exit is :normal-exit, including a worker that
+successfully records a terminal timeout and continues or drains. Nonzero
+exit is :fatal-exit; the supervisor still terminates siblings and retains
+clones. Fatal exit details are preserved separately in exception data.
+No job receipt can override a nonzero worker exit.
+
+The coordinator continues polling after a normal exit and bases runtime
+handoffs on the existing claim and session checks. At run completion the
+report, not the worker exit codes, determines the overall test outcome.
+A complete run with a timed-out receipt is :fail, not :incomplete or
+:pass; incomplete runs retain clones. A complete failed run follows the
+ordinary cleanup path and returns a failing CLI exit status.
+
+A bounded subprocess regression drives the real coordinator with two
+synthetic workers and validated receipt fixtures. It checks that the
+sibling remains live after the first worker exits normally with timeout
+and replacement receipts, and that the final report preserves the
+timeout and associated raw logs. A nonzero first worker exit instead
+cancels the sibling even if earlier receipts were valid. This exercises
+coordinator polling and cancellation, not native JVM replacement or ZFS.
 
 * Regression checks
 

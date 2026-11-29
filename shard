@@ -2794,6 +2794,21 @@
                      (str runtime)]))
          ffirst)))
 
+(defn- worker-exit-outcome [worker]
+  (let [{:keys [index runtime phase log process]} worker
+        exit (.exitValue ^Process process)]
+    {:worker index :runtime runtime :phase phase :exit exit :log (str log)
+     ;; Worker exit describes supervision/teardown, not test success.
+     ;; A terminal timeout receipt is a job failure, never a reason to
+     ;; reinterpret an otherwise normal worker exit as infrastructure failure.
+     :worker-outcome (if (zero? exit) :normal-exit :fatal-exit)}))
+
+(defn- require-normal-worker-exits! [outcomes]
+  (let [fatal (filterv #(not= :normal-exit (:worker-outcome %)) outcomes)]
+    (require! (empty? fatal)
+              "A Shard worker exited abnormally; clones retained"
+              {:workers outcomes :fatal-workers fatal})))
+
 (defn- execute-workers! [run clones manifest admitted-head]
   (let [;; Exactly one concurrently running worker per writable clone.
         ;; A clone may be reused serially after the previous runtime's
@@ -2836,17 +2851,12 @@
                   (if (empty? finished)
                     (do (Thread/sleep 100)
                         (recur active exits phases retired))
-                    (let [outcomes (mapv (fn [{:keys [index runtime phase log ^Process process]}]
-                                           {:worker index :runtime runtime :phase phase
-                                            :exit (.exitValue process) :log (str log)})
-                                         finished)
+                    (let [outcomes (mapv worker-exit-outcome finished)
                           _ (doseq [{:keys [worker runtime phase exit]} outcomes]
                               (println "SHARD WORKER EXIT" worker
                                        "runtime" runtime "phase" phase exit))
                           _ (flush)
-                          _ (require! (every? #(zero? (:exit %)) outcomes)
-                                      "A Shard worker exited abnormally; clones retained"
-                                      {:workers outcomes})
+                          _ (require-normal-worker-exits! outcomes)
                           _ (require! (not @interrupted?)
                                       "Shard run interrupted; clones retained")
                           ;; Read immutable receipts after each observed exit.

@@ -3934,6 +3934,112 @@ sys.exit(2)")
               (is (nil? @active)))
             (finally (reset! active nil))))))))
 
+(deftest coordinator-distinguishes-recovered-timeout-from-fatal-worker-exit
+  ;; Exercise the actual coordinator polling and cancellation path with
+  ;; bounded child processes and immutable receipt fixtures. No ZFS or
+  ;; native JVM launch is involved in this particular regression.
+  (doseq [fatal? [false true]]
+    (with-fixture
+      (fn [fx]
+        (let [embedded (persistent-shard-namespace!)
+              ns (-> (:worker embedded) meta :ns)
+              execute (ns-resolve ns 'execute-workers!)
+              launch (ns-resolve ns 'start-worker!)
+              read-results (ns-resolve ns 'read-results!)
+              real-read @read-results
+              script (ns-resolve ns 'script-command!)
+              root (:run fx)
+              release (file (:base fx) "release-sibling")
+              old-id "11111111-1111-4111-8111-111111111111"
+              replacement-id "22222222-2222-4222-8222-222222222222"
+              children (atom [])
+              seen (atom [])
+              jobs [(persistent-job "a-timeout" "shard.timeout-test" [] 1000)
+                    (persistent-job "b-recovered" "shard.recovered-test")
+                    (persistent-job "c-sibling" "shard.sibling-test")]
+              clones [{:mountpoint (str (:workspace fx))}
+                      {:mountpoint (str (file (:base fx) "clone-2"))}]]
+          (enumerate-persistent! fx (persistent-runtime ["clojure" "-M" "-m" "shard.worker.jvm"]) jobs)
+          (let [manifest (read-manifest fx)
+                estimated (zipmap (map :id jobs) (repeat 1000))]
+            (spit (file root "schedule.edn")
+                  (pr-str {:estimated-ms estimated}))
+            (seed-explain-result! fx "a-timeout" :timed-out "confirmed response timeout")
+            (seed-explain-result! fx "b-recovered" :passed "replacement completed")
+            (doseq [[id owner] [["a-timeout" old-id] ["b-recovered" replacement-id]]]
+              (let [path (file root "results" (str id ".edn"))
+                    receipt (assoc (edn/read-string (slurp path)) :worker-id owner)]
+                (spit path (pr-str receipt))
+                (doseq [suffix [".stdout.log" ".stderr.log"]]
+                  (spit (file root "logs" (str "jvm-" owner suffix)) "session diagnostic"))))
+            (let [start {:format :shard/job-start :version 1
+                         :inventory-sha256 (:inventory-sha256 manifest)
+                         :id "a-timeout" :runtime :jvm :worker-id old-id
+                         :started-at "2026-10-28T00:00:00Z" :timeout-ms 1000}
+                  timeout (assoc start :format :shard/job-timeout
+                                       :reason :response-timeout :seq 1
+                                       :observed-at "2026-10-28T00:00:01Z"
+                                       :elapsed-ms 1000)]
+              (spit (file root "claims" "a-timeout" "start.edn") (pr-str start))
+              (spit (file root "claims" "a-timeout" "timeout.edn") (pr-str timeout)))
+            (try
+              (let [outcome
+                    (try
+                      (with-redefs-fn
+                        {script (fn [] ["unused"])
+                         launch
+                         (fn [_ _ workspace runtime index _ & [phase]]
+                           (let [argv (if (= 1 index)
+                                        ["sh" "-c" (if fatal? "exit 7" "exit 0")]
+                                        ["sh" "-c"
+                                         "i=0; while [ ! -f \"$1\" ]; do i=$((i+1)); [ $i -lt 200 ] || exit 9; sleep 0.05; done"
+                                         "sh" (str release)])
+                                 process (.start (ProcessBuilder. ^java.util.List argv))
+                                 child {:index index :runtime runtime
+                                        :phase (or phase 0) :workspace workspace
+                                        :log (file root (str "worker-" index ".log"))
+                                        :process process}]
+                             (swap! children conj child)
+                             child))
+                         read-results
+                         (fn [run m]
+                           (when (and (not fatal?) (not (exists? release)))
+                             (let [sibling (:process (second @children))]
+                               (swap! seen conj (.isAlive ^Process sibling))
+                               (seed-explain-result! fx "c-sibling" :passed "sibling completed")
+                               (spit release "continue")))
+                           (real-read run m))}
+                        (fn [] (execute root clones manifest nil)))
+                      (catch clojure.lang.ExceptionInfo e e))
+                    summary (:edn (report fx))]
+                (is (= 2 (count @children)))
+                (is (every? #(not (.isAlive ^Process (:process %))) @children))
+                (if fatal?
+                  (do
+                    (is (instance? clojure.lang.ExceptionInfo outcome))
+                    (is (= :fatal-exit
+                           (get-in (ex-data outcome) [:fatal-workers 0 :worker-outcome])))
+                    (is (= 7 (get-in (ex-data outcome) [:fatal-workers 0 :exit])))
+                    (is (empty? @seen))
+                    (is (not (exists? release)))
+                    (is (= :incomplete (:overall summary))))
+                  (do
+                    (is (= [:normal-exit :normal-exit] (mapv :worker-outcome outcome)))
+                    (is (= [true] @seen) "Sibling must survive the recovered timeout")
+                    (is (= :fail (:overall summary)))
+                    (is (= 3 (:completed summary)))
+                    (is (= 1 (get-in summary [:counts :timed-out])))
+                    (is (= 2 (get-in summary [:counts :passed])))
+                    (is (= ["logs/jvm-11111111-1111-4111-8111-111111111111.stderr.log"
+                            "logs/jvm-11111111-1111-4111-8111-111111111111.stdout.log"]
+                           (:session-diagnostic-logs
+                            (first (filter #(= "a-timeout" (:id %)) (:jobs summary)))))))))
+              (finally
+                (doseq [{:keys [process]} @children]
+                  (when (.isAlive ^Process process)
+                    (.destroyForcibly ^Process process)
+                    (.waitFor ^Process process 5 TimeUnit/SECONDS)))))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
