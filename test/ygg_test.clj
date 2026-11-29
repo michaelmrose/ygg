@@ -577,3 +577,82 @@
 
 (when (= *file* (System/getProperty "babashka.file"))
   (apply -main *command-line-args*))
+
+(deftest clean-removes-empty-mountpoints-for-externally-destroyed-clones
+  (with-fixture
+    (fn [fx]
+      (successful! (run-ygg fx "-n" "2" "create"))
+      (let [ids (keys (clones fx))]
+        (update-mock! fx #(update % :objects (fn [objects] (apply dissoc objects ids))))
+        (successful! (run-ygg fx "clean"))
+        (is (= :idle (:status (status! fx))))
+        (is (empty? (.listFiles (path (:root fx) ".ygg/workers"))))))))
+
+(deftest reset-retains-history-and-lock-inodes-and-removes-current-snapshot
+  (with-fixture
+    (fn [fx]
+      (let [runs (path (:root fx) ".ygg/runs")
+            history (path runs "prior.edn")]
+        (.mkdirs runs)
+        (spit history "{:result :historical}\n")
+        (successful! (run-ygg fx "-n" "2" "create"))
+        (let [prior (lock-file-key fx)]
+          (successful! (run-ygg fx "reset"))
+          (is (= prior (lock-file-key fx))))
+        (is (empty? (clones fx)))
+        (is (not-any? #(str/includes? (str %) "@") (keys (:objects (mock-state fx)))))
+        (is (= "{:result :historical}\n" (slurp history)))
+        (is (= :idle (:status (status! fx))))
+        (successful! (run-ygg fx "reset"))
+        (successful! (run-ygg fx "create"))
+        (successful! (run-ygg fx "clean"))))))
+
+(deftest reset-repairs-absent-clones-and-absent-snapshot
+  (with-fixture
+    (fn [fx]
+      (successful! (run-ygg fx "create"))
+      (update-mock! fx #(update % :objects select-keys ["tank/fixture"]))
+      (spit (path (:root fx) ".ygg/.ygg-state-writing") "partial")
+      (successful! (run-ygg fx "reset"))
+      (is (= :idle (:status (status! fx))))
+      (is (not (exists? (path (:root fx) ".ygg/.ygg-state-writing")))))))
+
+(deftest reset-cleans-empty-orphans-but-refuses-unverified-data
+  (with-fixture
+    (fn [fx]
+      (let [orphan (path (:root fx) ".ygg/workers/1")]
+        (.mkdirs orphan)
+        (successful! (run-ygg fx "reset"))
+        (is (= :idle (:status (status! fx))))
+        (.mkdirs orphan)
+        (spit (path orphan "keep") "not verified disposable")
+        (refused! (run-ygg fx "reset"))
+        (is (= "not verified disposable" (slurp (path orphan "keep"))))))))
+
+(deftest reset-never-bypasses-an-unknown-run-lock
+  (with-fixture
+    (fn [fx]
+      (successful! (run-ygg fx "create"))
+      (let [run-lock (.toPath (path (:root fx) ".ygg/.shard-run.lock"))]
+        (with-open [channel (FileChannel/open run-lock
+                                             (into-array OpenOption
+                                                         [StandardOpenOption/CREATE
+                                                          StandardOpenOption/WRITE]))]
+          (.lock channel)
+          (refused! (run-ygg fx "reset"))
+          (is (= 1 (count (clones fx)))))
+        (successful! (run-ygg fx "reset"))
+        (is (empty? (clones fx)))))))
+
+(deftest reset-discards-corrupt-manifest-only-after-proving-no-worker-resources
+  (with-fixture
+    (fn [fx]
+      (successful! (run-ygg fx "create"))
+      (let [manifest (path (:root fx) ".ygg/.ygg-state.edn")]
+        (spit manifest "{broken")
+        (refused! (run-ygg fx "reset"))
+        (is (= 1 (count (clones fx))))
+        (is (= "{broken" (slurp manifest)))
+        (update-mock! fx #(update % :objects select-keys ["tank/fixture"]))
+        (successful! (run-ygg fx "reset"))
+        (is (= :idle (:status (status! fx))))))))

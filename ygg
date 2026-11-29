@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; Ygg: conservative ZFS workspace clones for a repository at a dataset root.
-;; Usage: ygg NAMESPACE [-n N] | ygg [-n N] create | status [--edn] | clean
+;; Usage: ygg NAMESPACE [-n N] | ygg [-n N] create | status [--edn] | clean | reset
 ;;        ygg tail [--workers|--stderr|--all] [--run PATH] [--once]
 ;;        ygg report [--edn] [--run PATH]
 ;;        ygg explain [--run PATH]
@@ -131,6 +131,8 @@
 (defn- state-path [root] (f (workspace root) state-file))
 (defn- worker-lock-path [root] (f (workspace root) ".workers.lock"))
 (defn- command-lock-path [root] (f (workspace root) ".command.lock"))
+(defn- run-lock-path [root] (f (workspace root) ".shard-run.lock"))
+(defn- reset-lock-path [root] (f (workspace root) ".reset.lock"))
 (defn- legacy-lock-path [root] (f root ".ygg.lock"))
 (defn- git-root! [root]
   (when-not (exists? (f root ".git"))
@@ -146,7 +148,9 @@
     (ordinary-directory! (f w "runs"))
     (when (symlink? (state-path root)) (fail! "Manifest may not be a symlink"))
     (doseq [[label lock-path] [["Worker" (worker-lock-path root)]
-                               ["Command" (command-lock-path root)]]]
+                               ["Command" (command-lock-path root)]
+                               ["Run" (run-lock-path root)]
+                               ["Reset" (reset-lock-path root)]]]
       (when (symlink? lock-path)
         (fail! (str label " lock may not be a symlink")))
       (when (and (exists? lock-path) (not (.isFile lock-path)))
@@ -288,39 +292,117 @@
         (mounted-clone! @state (get-in @state [:clones idx])))
       (println "Created" n "clones under" (str (worker-dir root)))
       (println "Original snapshot retained:" snapshot))))
-(defn- clean! [root source]
-  (let [p (workspace root) sf (state-path root)]
-    (workspace-shape! root)
-    (if-not (exists? sf)
-      (if (seq (children (worker-dir root)))
-        (fail! "Worker mountpoints without manifest; refusing cleanup")
-        (println "No recorded Ygg run"))
+(defn- worker-mount-path? [root point]
+  (let [workers (str (worker-dir root))]
+    (or (= point workers) (str/starts-with? point (str workers "/")))))
+(defn- assert-no-unrecorded-worker-datasets! [root source recorded]
+  ;; Include unmounted datasets, and any dataset configured beneath workers.
+  ;; No unrecorded or foreign dataset is ever destroyed based on its name.
+  (doseq [row (str/split-lines (zfs "list" "-H" "-t" "filesystem" "-o" "name,mountpoint"))
+          :let [[dataset point] (str/split row #"\t" 2)]
+          :when (and (not (contains? recorded dataset))
+                     (or (str/starts-with? dataset (str source "/ygg-"))
+                         (and point (worker-mount-path? root point))))]
+    (fail! (str "Unverified worker dataset remains; refusing cleanup: " dataset))))
+(defn- assert-no-worker-datasets! [root source]
+  (assert-no-unrecorded-worker-datasets! root source #{}))
+(defn- assert-no-worker-mounts! [root]
+  ;; ZFS's configured mountpoint alone does not rule out bind mounts or other
+  ;; filesystem types. Check the actual mount table before deleting directories.
+  (let [table (Files/readString (.toPath (f "/proc/self/mountinfo")))]
+    (doseq [line (str/split-lines table)
+            :let [fields (str/split line #" ")
+                  point (some-> (nth fields 4 nil)
+                                (str/replace #"\\([0-7]{3})"
+                                             (fn [[_ digits]]
+                                               (str (char (Integer/parseInt digits 8))))))]
+            :when (and point (worker-mount-path? root point))]
+      (fail! (str "Worker filesystem remains mounted: " point)))))
+(defn- remove-empty-worker-dirs! [root source]
+  (assert-no-worker-datasets! root source)
+  (assert-no-worker-mounts! root)
+  (let [entries (children (worker-dir root))]
+    ;; Validate all before removing any. Never recurse or delete unknown data.
+    (doseq [entry entries]
+      (let [p (.toFile entry)]
+        (when-not (and (re-matches #"[1-9][0-9]*" (.getName p))
+                       (not (symlink? p)) (.isDirectory p)
+                       (empty? (children p)))
+          (fail! (str "Unexpected or nonempty worker mountpoint; inspect manually: " p)))))
+    (doseq [entry entries]
+      (Files/delete entry))))
+(defn- cleanup-manifest! [root source sf resetting?]
+  (when (exists? sf)
+    (try
       (let [state (read-edn sf)]
         (valid-manifest! state root source)
-        (source-unchanged! state)
-        ;; Verify all existing clones before any destructive operation.
-        (doseq [clone (:clones state)
-                :when (zfs-exists? "filesystem" (:dataset clone))]
-          (exact-clone! state clone)
-          (no-dependents! (:dataset clone)))
-        (doseq [{:keys [dataset mountpoint] :as clone} (reverse (:clones state))
-                :when (zfs-exists? "filesystem" dataset)]
-          (exact-clone! state clone)
-          (when (= "yes" (property-value dataset "mounted"))
-            (println "Unmount verified clone:" dataset)
-            (sudo-zfs "unmount" dataset))
-          (exact-clone! state clone)
-          (no-dependents! dataset)
-          (when (= "yes" (property-value dataset "mounted"))
-            (fail! (str "Clone is still mounted: " dataset)))
-          (println "Destroy verified clone:" dataset)
-          (sudo-zfs "destroy" dataset)
-          (when (and (not (symlink? mountpoint))
-                     (.isDirectory (io/file mountpoint))
-                     (empty? (children mountpoint)))
-            (.delete (io/file mountpoint))))
-        (when-not (.delete sf) (fail! "Could not remove Ygg manifest"))
-        (println "Cleaned clones; original snapshot retained:" (:snapshot state))))))
+        state)
+      (catch Exception e
+        (if resetting?
+          (do
+            ;; A corrupted manifest is not permission to destroy ZFS objects.
+            ;; It may be discarded only after independently establishing that
+            ;; no worker datasets, mounts or unexplained files remain.
+            (assert-no-worker-datasets! root source)
+            (assert-no-worker-mounts! root)
+            (println "Discarding unreadable/invalid manifest after empty-workspace verification:" (.getMessage e))
+            nil)
+          (throw e))))))
+(defn- clean!
+  ([root source] (clean! root source false))
+  ([root source resetting?]
+   (let [sf (state-path root)
+         tmp (f (workspace root) ".ygg-state-writing")]
+     (workspace-shape! root)
+     (when (and (exists? tmp) (or (symlink? tmp) (not (.isFile tmp))))
+       (fail! "Unsafe manifest temporary file"))
+     (when (and (not resetting?) (exists? tmp))
+       (fail! "Abandoned manifest temporary file; use ygg reset"))
+     (if-let [state (cleanup-manifest! root source sf resetting?)]
+       (do
+         (assert-no-unrecorded-worker-datasets! root source (set (map :dataset (:clones state))))
+         ;; Reset may recover a missing snapshot when all its clones were
+         ;; already removed externally. A replaced snapshot still fails closed.
+         (if (and resetting?
+                  (not (zfs-exists? "snapshot" (:snapshot state)))
+                  (not-any? #(zfs-exists? "filesystem" (:dataset %)) (:clones state)))
+           (when-not (= (:source-guid state) (property-value source "guid"))
+             (fail! "Source filesystem identity changed; refusing operation"))
+           (source-unchanged! state))
+         (doseq [clone (:clones state)
+                 :when (zfs-exists? "filesystem" (:dataset clone))]
+           (exact-clone! state clone)
+           (no-dependents! (:dataset clone)))
+         (doseq [{:keys [dataset] :as clone} (reverse (:clones state))
+                 :when (zfs-exists? "filesystem" dataset)]
+           (exact-clone! state clone)
+           (when (= "yes" (property-value dataset "mounted"))
+             (println "Unmount verified clone:" dataset)
+             (sudo-zfs "unmount" dataset))
+           (exact-clone! state clone)
+           (no-dependents! dataset)
+           (when (= "yes" (property-value dataset "mounted"))
+             (fail! (str "Clone is still mounted: " dataset)))
+           (println "Destroy verified clone:" dataset)
+           (sudo-zfs "destroy" dataset))
+         ;; The old clean skipped mountpoints for already-absent clones.
+         ;; Remove them before deleting the manifest, keeping retries possible.
+         (remove-empty-worker-dirs! root source)
+         (when (and resetting? (exists? tmp)) (Files/delete (.toPath tmp)))
+         (when (and resetting? (:snapshot-guid state)
+                    (zfs-exists? "snapshot" (:snapshot state)))
+           (source-unchanged! state)
+           ;; Never force/recursively destroy; external dependents or holds
+           ;; are real reasons to retain this snapshot and refuse reset.
+           (sudo-zfs "destroy" (:snapshot state)))
+         (when-not (.delete sf) (fail! "Could not remove Ygg manifest"))
+         (if resetting?
+           (println "Reset workspace; historical reports and timing receipts retained")
+           (println "Cleaned clones; original snapshot retained:" (:snapshot state))))
+       (do (remove-empty-worker-dirs! root source)
+           (when (and resetting? (exists? tmp)) (Files/delete (.toPath tmp)))
+           (when (and resetting? (exists? sf)) (Files/delete (.toPath sf)))
+           (println "No recorded Ygg run; empty worker mountpoints removed"))))))
 (defn- verified-state! [root source]
   (workspace-shape! root)
   (let [sf (state-path root)]
@@ -870,6 +952,7 @@
            "  ygg create [-n N] [ROOT]"
            "  ygg status [--edn] [ROOT]"
            "  ygg clean [ROOT]"
+           "  ygg reset [ROOT]"
            "  ygg tail [--workers|--stderr|--all] [--once] [--run RUN] [ROOT]"
            "  ygg report [--edn|--timeline] [--summary] [--run RUN] [ROOT]"
            "  ygg explain [--run RUN] [ROOT]"
@@ -891,6 +974,8 @@
            "             at ROOT/.ygg/workers/1 ... N (default N=1; allowed 1..256)."
            "  status     Show verified clone/snapshot status; --edn emits EDN."
            "  clean      Safely unmount/destroy recorded clones; retain the source snapshot."
+           "  reset      Cancel this repository’s Shard run; clean verified clones and its snapshot."
+           "             Retain run logs/results/timing history; requires Python 3.9+ and Linux pidfds."
            ""
            "Run inspection commands (read-only; no ZFS privileges or locks):"
            "  tail       Follow last 10 lines and subsequent lines of JVM logs (default)."
@@ -921,7 +1006,7 @@
            ""
            "Configuration and prerequisites:"
            "  ygg.edn    Optional map supplying :action and :n defaults."
-           "  ZFS        create/status/clean require repository at the dataset root;"
+           "  ZFS        create/status/clean/reset require repository at the dataset root;"
            "             mutations use sudo -n -- zfs (authorize with sudo -v)."
            "  Safety     Shard holds .ygg/.workers.lock while using clones;"
            "             Ygg mutations serialize on .ygg/.command.lock."
@@ -984,7 +1069,7 @@
           (= "--edn" x)
           (do (when (:edn? parsed) (fail! "Duplicate --edn"))
               (recur (next xs) (assoc parsed :edn? true)))
-          (#{"create" "clean" "status" "tail" "report" "explain" "jobs" "timeline" "test"} x)
+          (#{"create" "clean" "reset" "status" "tail" "report" "explain" "jobs" "timeline" "test"} x)
           (do (when (:action parsed) (fail! "Multiple actions"))
               (recur (next xs) (assoc parsed :action (keyword x))))
           (str/starts-with? x "-") (fail! (str "Unrecognized option: " x))
@@ -1019,6 +1104,32 @@
     (fn []
       (legacy-lock-absent! root)
       (work))))
+(defn- with-reset-idle [root work]
+  (with-file-lock (reset-lock-path root)
+    "Ygg reset is active; refusing workspace mutation" work))
+(defn- reset-workspace! [root source]
+  (git-root! root)
+  (legacy-lock-absent! root)
+  (ensure-command-lock-directory! root)
+  (with-file-lock (reset-lock-path root)
+    "Another reset or ZFS mutation is active; retry reset after it finishes"
+    (fn []
+      (let [script (System/getProperty "babashka.file")
+            _ (when (str/blank? script) (fail! "Cannot locate Ygg installation"))
+            home (.getParentFile (.getCanonicalFile (f script)))
+            helper (f home "reset-processes.py")
+            shard (f home "shard")]
+        (when-not (and (.isFile helper) (.isFile shard))
+          (fail! "Install reset-processes.py alongside ygg and shard"))
+        (let [r (shell/sh "python3" (str helper) root (canonical shard))]
+          (when-not (str/blank? (:out r)) (print (:out r)) (flush))
+          (when-not (zero? (:exit r))
+            (fail! (str "Cannot verify Shard termination: " (:err r)))))
+        ;; Do not unlink lock inodes. A foreign or legacy holder is a refusal.
+        ;; Lock order agrees with Shard: run -> command -> workers.
+        (with-file-lock (run-lock-path root) "Shard run lock remains held; retry reset"
+          #(with-lock root
+             (fn [] (with-worker-idle root (fn [] (clean! root source true))))))))))
 (defn- run-path-tests! [root selection n namespace?]
   ;; Ygg is the user-facing interface; Shard remains the single coordinator.
   ;; The sibling executable is mandatory: never execute an unrelated `shard`
@@ -1061,8 +1172,8 @@
         n (or (:n cli) (:n config) 1)]
     (reset! display-mode (select-keys cli [:color :unicode]))
     (when-not (.isDirectory (io/file root)) (fail! "Not a directory"))
-    (when-not (#{:create :clean :status :tail :report :explain :jobs :timeline :test :select} action)
-      (fail! "Specify a test namespace (e.g. model) or create, clean, status, tail, report, explain, jobs, timeline"))
+    (when-not (#{:create :clean :reset :status :tail :report :explain :jobs :timeline :test :select} action)
+      (fail! "Specify a test namespace (e.g. model) or create, clean, reset, status, tail, report, explain, jobs, timeline"))
     (when-not (and (integer? n) (<= 1 n 256))
       (fail! "Clone count must be 1..256"))
     (when (and (:edn? cli) (:timeline? cli))
@@ -1103,10 +1214,12 @@
       :explain (explain! root cli)
       :jobs (jobs! root cli)
       (let [source (source-dataset root)]
-        (with-lock root #(case action
-                           :create (with-worker-idle root (fn [] (create! root source n)))
-                           :clean (with-worker-idle root (fn [] (clean! root source)))
-                           :status (status! root source (:edn? cli))))))))
+        (if (= :reset action)
+          (reset-workspace! root source)
+          (with-lock root #(case action
+                             :create (with-reset-idle root (fn [] (with-worker-idle root (fn [] (create! root source n)))))
+                             :clean (with-reset-idle root (fn [] (with-worker-idle root (fn [] (clean! root source)))))
+                             :status (status! root source (:edn? cli)))))))))
 (try
   (if (some #{"help" "--help" "-h"} *command-line-args*)
     (print-help!)

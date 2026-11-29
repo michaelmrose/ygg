@@ -3171,3 +3171,25 @@ sys.exit(2)")
 
 (when (= *file* (System/getProperty "babashka.file"))
   (apply -main *command-line-args*))
+
+(deftest scheduling-learns-from-validated-receipts-in-incomplete-runs
+  (with-fixture
+    (fn [fx]
+      (let [jobs [(job "alpha" ["true"]) (job "beta" ["true"]) (job "gamma" ["true"])]
+            embedded (persistent-shard-namespace!)
+            shard-ns (-> (:worker embedded) meta :ns)
+            prepare (ns-resolve shard-ns 'prepare-schedule)
+            report-data (ns-resolve shard-ns 'report-data!)
+            history (seed-schedule-history-run!
+                      fx 21 jobs {"alpha" {:status :passed :duration-ms 123000}
+                                  "beta" {:status :failed :duration-ms 2}})
+            _ (is (= :incomplete (:overall (report-data (str history) false))))
+            _ (enumerate! fx jobs)
+            schedule (prepare (:project fx) (read-manifest fx)
+                              [{:index 1 :workspace (str (:workspace fx)) :runtime :jvm}])]
+        (is (= 123000 (get-in schedule [:estimated-ms "alpha"])))
+        (is (= 123000 (get-in schedule [:estimated-ms "beta"])))
+        (is (= 123000 (get-in schedule [:estimated-ms "gamma"])))
+        (is (= :lpt (:origin schedule))
+            "Do not adopt the incomplete run as a warm-start schedule")
+        (is (= :incomplete (:overall (report-data (str history) false))))))))

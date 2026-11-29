@@ -1,0 +1,61 @@
+#+TITLE: Interrupted run recovery and partial timing history
+
+* Operator commands
+
+Run from the application repository root (not .ygg):
+
+#+begin_src sh
+sudo -v
+ygg reset
+ygg status --edn
+#+end_src
+
+Reset deliberately cancels the current repository's Shard coordinator,
+workers and identifiable orphan sandboxes. It uses Linux pidfds through
+Python 3.9+ (Linux 5.3+); the helper must be installed beside ygg and shard.
+Run as the same user who launched the tests, not as root. The ZFS commands
+continue to use the existing sudo -n policy.
+
+Reset holds a persistent reset gate, stops scoped processes, then acquires
+the existing run, command and worker locks. It never unlinks lock files.
+It verifies recorded clone GUIDs, origins and mountpoints before ordinary
+(nonrecursive, nonforced) destruction. It removes empty orphan mountpoints
+only after checking ZFS configuration and the Linux mount table. It removes
+the active source snapshot only when its recorded identity is verifiable.
+Older snapshots intentionally retained by earlier clean commands are not
+pruned. Repeated reset on an idle workspace is harmless.
+
+Reset preserves .ygg/runs, including immutable job receipts, claim evidence,
+logs, schedules, runtime source evidence and the latest link. Interrupted
+runs stay incomplete; reset never fabricates successful results. Reset can
+repair missing clones/snapshot and an invalid manifest if no worker datasets,
+mounts or unknown files remain. Unknown lock holders, unverified datasets,
+nonempty orphan directories, legacy locks, and busy mounts remain explicit
+refusals. A concurrent ZFS mutation may require retrying reset after it ends.
+Do not manually unlink a lock or use recursive/forced ZFS destruction to
+bypass a refusal.
+
+Clean remains non-interrupting, retains the original snapshot, and now removes
+empty mountpoint directories even when the corresponding clones were already
+destroyed. A reset does not roll back or edit application source files.
+
+* Scheduling and diagnosis
+
+A validated successful receipt is a duration observation even if another job
+in the same historical run did not finish. Incomplete reports remain incomplete;
+only complete reports are eligible as warm-start schedules. The existing
+bounded recent-history window and successful-only duration policy remain.
+Worker logs now include SHARD JOB START, job identifier, UTC timestamp and
+configured timeout, including for jobs which never return a receipt.
+
+* Regression checks
+
+#+begin_src sh
+python3 test/reset_processes_test.py -v
+bb test
+#+end_src
+
+The Python test exercises real PID-scoped termination and verifies another
+repository is not interrupted. The Clojure suite adds fake-ZFS cleanup and
+reset coverage and a partial-history scheduling regression. Live ZFS and
+Bubblewrap integration require a Linux host configured for Ygg.

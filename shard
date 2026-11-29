@@ -794,6 +794,8 @@
   (let [id (:id job)
         logfile (io/file run "logs" (str id ".log"))
         start (Instant/now)
+        _ (do (println "SHARD JOB START" id (str start) "timeout-ms" (:timeout-ms job))
+              (flush))
         result (if blocked-reason
                  (do (spit logfile (str "Blocked by unsuccessful prerequisite(s): "
                                        (pr-str (sort blocked-reason)) "\n"))
@@ -1851,8 +1853,9 @@
 (def ^:private duration-history-scan-limit 64)
 
 (defn- recent-run-data [root]
-  ;; Historical files are advisory.  Invalid, incomplete and symlinked runs
-  ;; must not break admission; all usable reports still undergo validation.
+  ;; Historical files are advisory. Invalid and symlinked runs must not
+  ;; break admission. Validated receipts in an incomplete run remain usable
+  ;; timing observations, but the incomplete run is never a passing report.
   (let [runs (io/file root ".ygg" "runs")]
     (keep (fn [^java.io.File dir]
             (when (and (.isDirectory dir)
@@ -1863,7 +1866,7 @@
                 (let [report (report-data! (.getPath dir) false)
                       schedule (read-edn! (slurp (io/file dir "schedule.edn"))
                                           "historical schedule")]
-                  (when (and (#{:pass :fail} (:overall report))
+                  (when (and (#{:pass :fail :incomplete} (:overall report))
                              (= schedule-format (:format schedule))
                              (= 1 (:version schedule))
                              (= (:inventory-sha256 report)
@@ -1914,7 +1917,8 @@
          fresh (lpt-queues jobs specs estimated)
          ;; A scoped run cannot eclipse a compatible older full-run queue.
          previous (some (fn [{:keys [schedule] :as datum}]
-                          (when (and (= (count specs) (:worker-count schedule))
+                          (when (and (#{:pass :fail} (get-in datum [:report :overall]))
+                                     (= (count specs) (:worker-count schedule))
                                      (= (mapv :runtime specs) (:runtimes schedule))
                                      (valid-queues? (:queues schedule) specs jobs))
                             datum)) history)
@@ -2068,6 +2072,17 @@
                                                        StandardOpenOption/WRITE]))]
       (let [lock (try (.tryLock channel) (catch Exception _ nil))]
         (require! (some? lock) "Another Shard run is active")
+        ;; Reset takes this gate before terminating the old coordinator.
+        ;; Check it while holding the run lease, then release the gate so an
+        ;; operator can cancel an active run. Never unlink either lock inode.
+        (let [gate (.toPath (io/file root ".ygg" ".reset.lock"))]
+          (require! (not (Files/isSymbolicLink gate)) "Refusing symlink reset lock")
+          (with-open [gate-channel (FileChannel/open gate
+                                                    (into-array OpenOption
+                                                                [StandardOpenOption/CREATE
+                                                                 StandardOpenOption/WRITE]))]
+            (require! (some? (try (.tryLock gate-channel) (catch Exception _ nil)))
+                      "Ygg reset is active; refusing new Shard run")))
         ;; Closing the channel releases its OS lock, even if callback throws.
         (callback)))))
 
