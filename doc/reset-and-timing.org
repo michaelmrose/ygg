@@ -898,3 +898,38 @@ by this fixture. The existing terminal probe covers that separate seam.
 Static delimiter validation only; Babashka remains unavailable. Native
 acceptance and reset during intervention are still outstanding; public
 enablement is not claimed. No Gesso changes.
+
+* Adaptive timeout project — revision 16: reset and cleanup acceptance
+
+The coordinator's cleanup boundary now uses complete-run-report!, under
+the existing worker lease. The report must be pass or fail, contain all
+manifest jobs and match the inventory identity; recorded process groups
+are checked again immediately before the lease is released. The normal
+Ygg clean invocation remains outside the worker lease and inside the run
+lease. A complete unsuccessful abort can authorize normal cleanup, but
+an accepted or terminated abort without its receipt cannot. Existing
+verified ZFS checks and reset behavior are not relaxed.
+
+The real-worker acceptance fixture additionally exercises that exact
+completion boundary. A new reset regression launches a real standalone
+subprocess worker in the repository's actual .ygg/runs and workers path
+layout, then invokes the installed reset-processes.py helper, once with
+an observed crossing but no authorization and once after immutable
+acceptance. The latter case permits either a completed aborted receipt
+or a still-incomplete accepted/terminated state, depending on which
+side of the interruption boundary wins. An independent deliberately
+long job ensures that the run cannot finish normally before reset.
+The test requires disappearance of the worker and its recorded groups,
+retention of claims and crossing evidence, an incomplete report and
+refusal at the coordinator's cleanup boundary. It does not call ZFS,
+and the pending case is a crossing awaiting consent, not an actual
+blocked TTY reader. Fixtures without verified termination are retained.
+Native JVM replacement/reset and actual ZFS cleanup acceptance are
+still outstanding.
+
+No public gate change; Clojure tests remain unexecuted in the review
+environment. At this point prioritize executing bb test, bb
+test:terminal and SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE=1 bb test on the
+configured development host, then use failures to drive further
+revisions. Do not infer readiness from the number of committed tests.
+No Gesso changes.

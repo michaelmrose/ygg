@@ -4851,6 +4851,7 @@ sys.exit(2)")
               real-start @start-worker!
               script-command! (ns-resolve n 'script-command!)
               verify-groups! (ns-resolve n 'assert-no-running-sessions!)
+              complete-report! (ns-resolve n 'complete-run-report!)
               live-group? (ns-resolve n 'live-in-group?)
               observation (ns-resolve n 'duration-observation)
               events (atom [])
@@ -4918,6 +4919,8 @@ sys.exit(2)")
             (when (and (= 0 exit) (= expected-scope (:scope proof))
                        (integer? (:process-group proof)) (pos? (:process-group proof)))
               (verify-groups! run manifest)
+              (is (= :fail (:overall (complete-report! run manifest)))
+                  "Complete aborted runs are eligible for normal cleanup")
               (let [dead? (not (live-group? (:process-group proof)))]
                 (is dead? "Aborted host process group must be gone")
                 (when (and dead? (= :fail (:overall report-data))
@@ -4956,6 +4959,101 @@ sys.exit(2)")
         (do
           (exercise-adaptive-worker! :subprocess native)
           (exercise-adaptive-worker! :persistent-jvm native))))))
+
+(deftest reset-during-adaptive-subprocess-intervention
+  ;; Real pidfd reset helper, repository-scoped argv and layout.
+  ;; Do not invoke ZFS from disposable fixtures or delete a live clone.
+  (doseq [phase [:pending :accepted]]
+    (testing (name phase)
+      (let [original (fixture)
+            root (:project original)
+            run (file root ".ygg" "runs" "run-adaptive-reset")
+            clone (file root ".ygg" "workers" "1")
+            fx (assoc original :run run :workspace clone)
+            helper (file (.getParentFile (file (:shard fx))) "reset-processes.py")
+            prior-script (System/getProperty "babashka.file")
+            started (atom nil)
+            safe-to-remove? (atom false)]
+        (try
+          (.mkdirs (.getParentFile run))
+          (.mkdirs clone)
+          (System/setProperty "babashka.file" (:shard fx))
+          (binding [*fixture-bin* (.getAbsolutePath (:bin fx))]
+            (enumerate! fx
+                        [(assoc (job "a-hung" ["sleep" "90"]) :timeout-ms 60000)
+                         ;; Even if the abort completes first, the run
+                         ;; cannot complete normally before reset.
+                         (assoc (job "b-independent" ["sleep" "90"]) :timeout-ms 60000)])
+            (let [embedded (persistent-shard-namespace!)
+                  n (-> (:worker embedded) meta :ns)
+                  manifest (bind-adaptive-fixture! fx embedded :subprocess)
+                  notice! (ns-resolve n 'read-live-soft-notice!)
+                  publish! (ns-resolve n 'publish-bound-abort!)
+                  complete-report! (ns-resolve n 'complete-run-report!)
+                  verify! (ns-resolve n 'assert-no-running-sessions!)
+                  ticket! (requiring-resolve 'shard.prompt-broker/dispatch-ticket)
+                  claim (file run "claims" "a-hung")
+                  event (file claim "soft-timeout.edn")
+                  ack (file claim "abort-ack.edn")
+                  reset-processes! (fn []
+                                     (exec! root ["python3" (str helper) (str root) (:shard fx)]
+                                            {} 70000))]
+              (reset! started
+                      (start-cli! fx clone
+                                  [(:bb fx) (:shard fx) "worker" (str run)
+                                   (str clone) "jvm" "1000"] {}))
+              (when-not (await-file! event 20000)
+                (throw (ex-info "Missing adaptive crossing in reset fixture"
+                                {:log (slurp (:log @started))})))
+              (let [notice (notice! run manifest "a-hung")]
+                (is (map? notice))
+                (when (= phase :accepted)
+                  (is (= :published
+                         (:status (publish! run manifest
+                                            {:selection 1 :dispatch (ticket! notice)}))))
+                  (when-not (await-file! ack 10000)
+                    (throw (ex-info "Missing accepted abort acknowledgement"
+                                    {:log (slurp (:log @started))})))
+                  (is (= :accepted (:decision (edn/read-string (slurp ack)))))))
+              (let [outcome (reset-processes!)]
+                (is (= 0 (:exit outcome)) (:out outcome))
+                (is (.waitFor ^Process (:process @started) 5 TimeUnit/SECONDS))
+                (when (and (= 0 (:exit outcome))
+                           (not (.isAlive ^Process (:process @started))))
+                  (verify! run manifest)
+                  (is (exists? clone) "Signal helper never destroys clones")
+                  (is (exists? event) "Retain immutable crossing and claim")
+                  (is (not (exists? (file run "results" "b-independent.edn"))))
+                  (let [r (report fx)
+                        entry (first (get-in r [:edn :jobs]))
+                        abort-state (get-in entry [:abort-evidence :state])]
+                    (is (= 1 (:exit r)) (:out r))
+                    (is (= :incomplete (get-in r [:edn :overall])))
+                    (is (thrown? Exception (complete-report! run manifest)))
+                    (if (= phase :pending)
+                      (do
+                        (is (nil? abort-state))
+                        (is (= :claimed-without-result (:status entry)))
+                        (is (not (exists? (file claim "abort-request.edn")))))
+                      ;; Interruption can win before the receipt, or abort
+                      ;; can finish first. Neither is a timeout sample.
+                      (do
+                        (is (#{:accepted-unverified :terminated-without-receipt :aborted}
+                             abort-state))
+                        (is (#{:claimed-without-result :aborted} (:status entry)))
+                        (is (not (exists? (file claim "timeout.edn")))))))
+                  (reset! safe-to-remove? true)))))
+          (finally
+            (when-let [^Process p (:process @started)]
+              (when (.isAlive p)
+                (.destroy p)
+                (.waitFor p 35 TimeUnit/SECONDS)))
+            (if prior-script
+              (System/setProperty "babashka.file" prior-script)
+              (System/clearProperty "babashka.file"))
+            (if @safe-to-remove?
+              (remove-tree! (:base fx))
+              (println "ADAPTIVE RESET FIXTURE RETAINED" (str (:base fx))))))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]

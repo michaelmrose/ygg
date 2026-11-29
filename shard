@@ -3764,6 +3764,19 @@
                         (ex-data ex))}))
     (merge (:value planning-result) {:preflight (:value integrity-result)})))
 
+(defn- complete-run-report! [run manifest]
+  ;; Called under the worker lease, after coordinator supervision has
+  ;; completed. Receipts are necessary but not sufficient for cleanup.
+  (let [report (report-data! (str run))]
+    (print-report! report run)
+    (require! (and (#{:pass :fail} (:overall report))
+                   (= (:total report) (:completed report) (count (:jobs manifest)))
+                   (= (:inventory-sha256 manifest) (:inventory-sha256 report)))
+              "Run is incomplete; preserve clones and results"
+              {:run (str run)})
+    (assert-no-running-sessions! run manifest)
+    report))
+
 (defn- run! [opts]
   ;; Incremental implementation gate: never silently ignore an accepted
   ;; deadline override or advertise an unavailable intervention mechanism.
@@ -3862,12 +3875,7 @@
                       (flush)
                       (execute-workers! run clones manifest
                                         (when preflight head))
-                      (let [report (report-data! (.getPath run))]
-                        (print-report! report run)
-                        (require! (not= :incomplete (:overall report))
-                                  "Run is incomplete; preserve clones and results"
-                                  {:run (str run)})
-                        {:run run :report report}))))]
+                      {:run run :report (complete-run-report! run manifest)})))]
             (command! root ["ygg" "clean"])
             (println "SHARD CLEANED" (str (:run outcome)))
             (flush)
