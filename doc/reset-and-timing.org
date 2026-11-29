@@ -56,14 +56,16 @@ result, claim ownership, or scheduling policy.
 
 - :completed :: A terminal :passed or :failed receipt. An assertion failure
   is still a completed execution.
-- :timed-out :: An explicit validated :timed-out receipt, not an inference
-  from a missing result. Currently subprocess jobs can publish this receipt.
+- :timed-out :: An explicit validated :timed-out receipt or a validated JVM
+  response-timeout observation, not an inference from a missing result.
+  A timeout observation alone leaves the job status claimed-without-result.
 - :execution-error :: A validated execution-error receipt; this is distinct
   from a test assertion failure or a confirmed deadline expiry.
 - :blocked :: A validated blocked receipt; the test was not executed.
 - :unresolved :: A claim exists but no terminal receipt exists. The process
   may still be active, interrupted, crashed, or timed out without publishing
-  evidence. Even a claim older than the declared timeout remains unresolved.
+  evidence. Even a claim older than the declared timeout remains unresolved
+  unless explicit timeout evidence exists.
 - :not-started :: A ready or waiting job with no claim or result.
 
 An explicit interruption outcome is reserved for future durable cancellation
@@ -87,8 +89,26 @@ The report exposes validated :start-evidence on the corresponding job.
 When a terminal receipt exists, the start must agree with its worker and
 timestamp. Legacy receipts without starts remain valid. A start indicates
 dispatch intent, not proof that a subprocess or JVM command actually
-started, timed out or terminated. A start without a terminal receipt
-remains unresolved and supplies no duration sample.
+started, timed out or terminated. A start without a terminal receipt or
+explicit timeout evidence remains unresolved and supplies no duration sample.
+
+* Confirmed persistent JVM deadline evidence
+
+When the persistent JVM run command throws the typed response-timeout
+exception after poisoning and teardown return, the claim owner atomically
+publishes claims/JOB/timeout.edn. The record binds the start evidence,
+the command sequence, the configured deadline, observation timestamp,
+and monotonic elapsed duration (including teardown). A generic socket
+failure, interruption, or shutdown timeout is not this observation.
+
+The reporter validates the timeout against the start, runtime kind and
+inventory. It exposes :timeout-evidence and :execution-outcome :timed-out
+without inventing a terminal receipt. The job status remains
+:claimed-without-result and the run remains incomplete. The worker still
+throws the original exception; no continuation or change to the safety
+boundary occurs. If teardown itself throws before the original deadline
+exception reaches Shard, this revision does not record a confirmed timeout.
+Scheduling will consume the validated observations in a later revision.
 
 * Regression checks
 

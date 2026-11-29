@@ -365,6 +365,25 @@
       (Files/createLink dest tmp)
       (finally (Files/deleteIfExists tmp)))))
 
+(defn- publish-job-timeout! [run manifest job worker-id start elapsed-ms data]
+  ;; A confirmed response deadline is evidence, not a terminal job receipt.
+  ;; Preserve the original fatal worker/poisoned-session path.
+  (let [dir (.toPath (io/file run "claims" (:id job)))
+        tmp (.resolve dir (str ".timeout." (UUID/randomUUID) ".tmp"))
+        dest (.resolve dir "timeout.edn")]
+    (try
+      (spit (.toFile tmp)
+            (canonical-edn {:format :shard/job-timeout :version 1
+                            :inventory-sha256 (:inventory-sha256 manifest)
+                            :id (:id job) :runtime (:runtime job)
+                            :worker-id worker-id :started-at (str start)
+                            :observed-at (str (Instant/now))
+                            :timeout-ms (:timeout-ms job)
+                            :elapsed-ms elapsed-ms
+                            :reason :response-timeout :seq (:seq data)}))
+      (Files/createLink dest tmp)
+      (finally (Files/deleteIfExists tmp)))))
+
 (defn- signal-group! [signal pid]
   ;; Tests run in sessions created by `setsid`. A process-group signal reaches
   ;; descendants still in that session, not merely the first process.
@@ -802,6 +821,29 @@
 (defn- runtime-execution [manifest runtime]
   (get-in manifest [:runtimes runtime :execution] :subprocess))
 
+(defn- execute-with-timeout-evidence! [run manifest job session logfile worker-id start]
+  (let [dispatch-ns (System/nanoTime)]
+    (try
+      (persistent-execution! job session logfile)
+      (catch clojure.lang.ExceptionInfo e
+        (let [data (ex-data e)]
+          (when (and (not @worker-interrupted?)
+                     (= :response-timeout (:shard.runtime.jvm-session/reason data))
+                     (= :run (:type data))
+                     (integer? (:seq data)) (pos? (:seq data)))
+            ;; run! rethrows this exception only after poisoning and teardown
+            ;; have returned. Evidence publication must not hide that exception.
+            (try
+              (publish-job-timeout! run manifest job worker-id start
+                                    (long (/ (- (System/nanoTime) dispatch-ns) 1000000))
+                                    data)
+              (catch Exception publication-error
+                (.addSuppressed e publication-error)
+                (binding [*out* *err*]
+                  (println "SHARD TIMEOUT EVIDENCE ERROR"
+                           (:id job) (.getMessage publication-error))))))
+          (throw e))))))
+
 (defn- run-claimed-job!
   ([run manifest workspace worker-env worker-id job blocked-reason]
    (run-claimed-job! run manifest workspace worker-env worker-id job blocked-reason nil))
@@ -829,7 +871,8 @@
                    (do (require! (some? session)
                                  "Persistent JVM session not admitted; no subprocess fallback"
                                  {:job id})
-                       (persistent-execution! job session logfile))))]
+                       (execute-with-timeout-evidence!
+                         run manifest job session logfile worker-id start))))]
     ;; A test terminated by the worker's signal handler is NOT an ordinary
     ;; failed/passed test. Leave its claim incomplete for manual recovery.
     (require! (not @worker-interrupted?)
@@ -1290,6 +1333,41 @@
                           "Job start disagrees with terminal result" {:id id}))
               [id record])))))
 
+(defn- read-job-timeouts! [run manifest results starts claims]
+  (into {}
+        (for [{:keys [id runtime]} (:jobs manifest)
+              :when (contains? claims id)
+              :let [f (io/file run "claims" id "timeout.edn")]
+              :when (Files/exists (.toPath f) no-follow)]
+          (do
+            (check-artifact! f false)
+            (let [record (read-edn! (slurp f) "job timeout")
+                  start (get starts id)
+                  result (get results id)
+                  binding-keys [:inventory-sha256 :id :runtime :worker-id
+                                :started-at :timeout-ms]]
+              (require! (and (map? record)
+                             (= (set (keys record))
+                                (into (set binding-keys)
+                                      [:format :version :observed-at :elapsed-ms
+                                       :reason :seq]))
+                             (= :shard/job-timeout (:format record))
+                             (= 1 (:version record))
+                             (some? start)
+                             (= (select-keys start binding-keys)
+                                (select-keys record binding-keys))
+                             (= :persistent-jvm (runtime-execution manifest runtime))
+                             (= :response-timeout (:reason record))
+                             (integer? (:seq record)) (pos? (:seq record))
+                             (integer? (:elapsed-ms record))
+                             (<= (:timeout-ms record) (:elapsed-ms record))
+                             (or (nil? result) (= :timed-out (:status result))))
+                        "Invalid job-timeout evidence" {:id id})
+              (require! (not (.isBefore (parse-instant! (:observed-at record) :observed-at id)
+                                        (parse-instant! (:started-at start) :started-at id)))
+                        "Timeout evidence predates job start" {:id id})
+              [id record])))))
+
 (defn- validate-result! [by-id results artifacts id result]
   (let [job (by-id id)
         deps (:depends-on job)
@@ -1436,7 +1514,8 @@
         by-id (into {} (map (juxt :id identity) jobs))
         artifacts (scan-artifacts! run (set (keys by-id)))
         results (read-results! run manifest)
-        starts (read-job-starts! run manifest results (:claims artifacts))]
+        starts (read-job-starts! run manifest results (:claims artifacts))
+        timeouts (read-job-timeouts! run manifest results starts (:claims artifacts))]
     (doseq [[id result] results]
       (validate-result! by-id results artifacts id result))
     ;; Once the inventory is complete, every process-wide JVM diagnostic
@@ -1464,7 +1543,13 @@
                                            (every? #(= :passed (:status (get results %))) depends-on) :ready
                                            :else :waiting))]
                             (cond-> {:id id :gate gate :runtime runtime :status status
-                                      :execution-outcome (execution-outcome status)}
+                                      :execution-outcome (if (contains? timeouts id)
+                                                           :timed-out
+                                                           (execution-outcome status))}
+                              (contains? timeouts id)
+                              (assoc :timeout-evidence (select-keys (timeouts id)
+                                                                    [:reason :seq :observed-at
+                                                                     :timeout-ms :elapsed-ms]))
                               (contains? starts id)
                               (assoc :start-evidence (select-keys (starts id)
                                                                  [:started-at :worker-id :timeout-ms]))
@@ -1643,8 +1728,12 @@
     (println)
     (println (tint :title "YGG EXPLAIN") (tint (if (seq bad) :fail :pass) (count bad)) "unsuccessful job(s)")
     (println (tint :dim (divider-line 72)))
-    (doseq [[index {:keys [id status log blocked-by]}] (map-indexed vector bad)]
+    (doseq [[index {:keys [id status log blocked-by timeout-evidence]}] (map-indexed vector bad)]
       (println (str " " (inc index) (glyph " │ " ". ") id " [" (outcome-text status) "]"))
+      (when timeout-evidence
+        (println "    Confirmed JVM response timeout:"
+                 (:timeout-ms timeout-evidence) "ms deadline;"
+                 (:elapsed-ms timeout-evidence) "ms elapsed including teardown"))
       (when (seq blocked-by)
         (println "    Blocked by:" (str/join ", " blocked-by)))
       (if-not log
