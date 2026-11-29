@@ -1551,6 +1551,11 @@
                               (assoc :timeout-evidence (select-keys (timeouts id)
                                                                     [:reason :seq :observed-at
                                                                      :timeout-ms :elapsed-ms]))
+                              (contains? timeouts id)
+                              (assoc :session-diagnostic-logs
+                                     (->> (:session-logs artifacts)
+                                          (filter #(= (:worker-id (starts id)) (:worker-id %)))
+                                          (map #(str "logs/" (:name %))) sort vec))
                               (contains? starts id)
                               (assoc :start-evidence (select-keys (starts id)
                                                                  [:started-at :worker-id :timeout-ms]))
@@ -1729,12 +1734,14 @@
     (println)
     (println (tint :title "YGG EXPLAIN") (tint (if (seq bad) :fail :pass) (count bad)) "unsuccessful job(s)")
     (println (tint :dim (divider-line 72)))
-    (doseq [[index {:keys [id status log blocked-by timeout-evidence]}] (map-indexed vector bad)]
+    (doseq [[index {:keys [id status log blocked-by timeout-evidence session-diagnostic-logs]}] (map-indexed vector bad)]
       (println (str " " (inc index) (glyph " │ " ". ") id " [" (outcome-text status) "]"))
       (when timeout-evidence
         (println "    Confirmed JVM response timeout:"
                  (:timeout-ms timeout-evidence) "ms deadline;"
-                 (:elapsed-ms timeout-evidence) "ms elapsed including teardown"))
+                 (:elapsed-ms timeout-evidence) "ms elapsed including teardown")
+        (doseq [path session-diagnostic-logs]
+          (println "    JVM diagnostic log (may contain thread dump):" path)))
       (when (seq blocked-by)
         (println "    Blocked by:" (str/join ", " blocked-by)))
       (if-not log

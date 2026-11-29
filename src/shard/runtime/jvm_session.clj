@@ -26,7 +26,8 @@
            [java.nio.channels Channels ServerSocketChannel SocketChannel]
            [java.nio.file Files Path LinkOption]
            [java.nio.file.attribute PosixFilePermission]
-           [java.util.concurrent TimeUnit]))
+           [java.util.concurrent TimeUnit]
+           [java.lang ProcessBuilder$Redirect]))
 
 (def ^:private default-startup-ms 20000)
 (def ^:private default-shutdown-ms 10000)
@@ -83,6 +84,7 @@
                             (re-seq #"[0-9]+" pid-line)))]
         {:pid (long pid) :state (first fields)
          :pgid (Long/parseLong (nth fields 2))
+         :start-ticks (nth fields 19)
          :ns-pids ns-pids :base base})
       (catch java.nio.file.NoSuchFileException _ nil)
       (catch java.io.IOException e
@@ -178,6 +180,55 @@
     (require-valid! (= 1 (count matches)) :pid
                     "Cannot uniquely attest JVM PID inside isolated namespaces")
     (:pid (first matches))))
+
+(def ^:private dump-signal-script
+  ;; Open a pidfd BEFORE checking identity so PID reuse cannot redirect the
+  ;; signal between validation and delivery. Never signal a process group.
+  (str "import os, signal, sys\n"
+       "pid, ticks, pgid = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
+       "fd = os.pidfd_open(pid)\n"
+       "try:\n"
+       "    with open('/proc/%d/stat' % pid) as f:\n"
+       "        fields = f.read().rsplit(')', 1)[1].split()\n"
+       "    if fields[19] != ticks or int(fields[2]) != pgid:\n"
+       "        raise RuntimeError('JVM process identity changed')\n"
+       "    signal.pidfd_send_signal(fd, signal.SIGQUIT)\n"
+       "finally:\n"
+       "    os.close(fd)\n"))
+
+(defn- dump-target [pid]
+  ;; Diagnostics are optional, including on hosts without readable procfs.
+  (try
+    (when-let [{:keys [pgid start-ticks]} (proc-details pid)]
+      {:pid pid :pgid pgid :start-ticks start-ticks})
+    (catch Exception _ nil)))
+
+(defn- request-timeout-thread-dump! [session job-id]
+  (let [{:keys [pid pgid start-ticks]} (:dump-target session)]
+    (if-not (and pid pgid start-ticks
+                 (.isAlive ^Process (:process session)))
+      (println "SHARD JVM THREAD DUMP UNAVAILABLE" job-id "no live attested target")
+      (let [builder (ProcessBuilder. ^java.util.List
+                                    ["python3" "-c" dump-signal-script
+                                     (str pid) start-ticks (str pgid)])]
+        (.redirectErrorStream builder true)
+        (.redirectOutput builder ProcessBuilder$Redirect/INHERIT)
+        (let [helper (.start builder)]
+          (try
+            (if (and (.waitFor helper 2 TimeUnit/SECONDS)
+                     (zero? (.exitValue helper)))
+              (do
+                (println "SHARD JVM THREAD DUMP REQUESTED" job-id "pid" pid
+                         "see session stdout/stderr")
+                (flush)
+                ;; HotSpot emits the dump asynchronously; allow bounded time
+                ;; to write it. A delivered signal is not proof of a full dump.
+                (Thread/sleep 2000))
+              (println "SHARD JVM THREAD DUMP UNAVAILABLE" job-id "signal helper failed"))
+            (finally
+              (when (.isAlive helper)
+                (.destroyForcibly helper)
+                (.waitFor helper 1 TimeUnit/SECONDS)))))))))
 
 (defn- release-transport! [session]
   (close-quietly! (:channel session))
@@ -414,7 +465,11 @@
             (reset! (:phase session) :active)
             (assoc session :pid (:pid ready)
                            :namespace-pid (:pid ready)
-                           :host-jvm-pid @(:attested-host-pid session))))
+                           :host-jvm-pid @(:attested-host-pid session)
+                           :dump-target (dump-target
+                                         (if admitted?
+                                           @(:attested-host-pid session)
+                                           (.pid ^Process @process))))))
         (catch Throwable t
           (close-quietly! @channel)
           (close-quietly! @listener)
@@ -449,7 +504,20 @@
           (swap! (:next-seq session) inc)
           reply)
         (catch Throwable t
-          (poison! session)
+          (try
+            (when (and (= :response-timeout
+                          (:shard.runtime.jvm-session/reason (ex-data t)))
+                       (= :run (:type (ex-data t))))
+              (reset! (:phase session) :poisoned)
+              (try
+                (request-timeout-thread-dump! session job-id)
+                (catch Throwable diagnostic-error
+                  (binding [*out* *err*]
+                    (println "SHARD JVM THREAD DUMP UNAVAILABLE" job-id
+                             (.getMessage diagnostic-error))))))
+            (finally
+              ;; Even a failed or interrupted diagnostic MUST reach teardown.
+              (poison! session)))
           (throw t))))))
 
 (defn stop!

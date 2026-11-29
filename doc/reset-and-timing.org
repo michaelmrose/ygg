@@ -209,6 +209,33 @@ durations or a wall-clock benchmark. It assumes all workers are admitted
 at time zero and that the timeout does not abort execution; actual JVM
 recovery and native sandbox tests are separate.
 
+* Timeout thread diagnostics
+
+A typed persistent JVM run response timeout requests a HotSpot thread dump
+before poisoning teardown closes the control socket and terminates the
+process group. Shard marks the session poisoned first, uses the host JVM PID
+attested at admission (or the directly launched test JVM), and records its
+Linux process start ticks and group at handshake.
+
+A bounded Python helper opens a Linux pidfd, verifies the captured process
+identity against procfs, and sends SIGQUIT to that single JVM. No group
+signal, unverified PID fallback, host-side attach or namespace entry is
+used. This avoids the private PID and /tmp namespace limitations of jcmd.
+The helper gets two seconds, followed by two seconds for asynchronous dump
+output and at most one second for helper cleanup. Diagnostic failures do
+not prevent the original teardown. Python 3.9+ with Linux pidfd support
+and a JVM that handles SIGQUIT (such as ordinary HotSpot without -Xrs)
+are necessary for this diagnostic; they are not required for the existing
+timeout failure path.
+
+Thread dumps are written to the already retained session stdout/stderr
+files. Worker logs distinguish a requested signal from an unavailable
+diagnostic; successful delivery is not proof of a complete dump. The
+report and explain command expose the matching session diagnostic logs
+for a timeout, without misattributing the whole session log to one job.
+The live JVM regression checks for a HotSpot dump when pidfds are usable.
+No job result or recovery guarantee changes in this revision.
+
 * Regression checks
 
 #+begin_src sh

@@ -2516,6 +2516,14 @@ sys.exit(2)")
                     (is (= :threw (:status outcome)) (pr-str outcome)))))
               (is (= :poisoned @(:phase @s)))
               (is (not (.isAlive ^Process (:process @s))))
+              (let [probe (exec! (:project fx)
+                                 ["python3" "-c"
+                                  "import os,signal; fd=os.pidfd_open(os.getpid()); os.close(fd); assert hasattr(signal,'pidfd_send_signal')"]
+                                 {})]
+                (when (zero? (:exit probe))
+                  (is (str/includes? (slurp (file (:base fx) "timed.1.out"))
+                                     "Full thread dump")
+                      "Live HotSpot timeout must request a thread dump before teardown")))
               (is (= 1 (count (or (.listFiles (file (:run fx) "claims")) []))))
               (is (empty? (results fx)) "Timed-out claim must NOT have a terminal receipt yet")
               (let [r (report fx)
@@ -2532,7 +2540,15 @@ sys.exit(2)")
                 (is (and (integer? (:elapsed-ms evidence)) (<= 200 (:elapsed-ms evidence))))
                 (is (not (contains? entry :duration-ms)))
                 (when (exists? f)
-                  (let [record (edn/read-string (slurp f))]
+                  (let [record (edn/read-string (slurp f))
+                        prefix (str "jvm-" (:worker-id record))
+                        logs [(str prefix ".stderr.log") (str prefix ".stdout.log")]
+                        run (:run fx)]
+                    (doseq [name logs] (spit (file run "logs" name) "session diagnostics"))
+                    (is (= (mapv #(str "logs/" %) logs)
+                           (get-in (report fx) [:edn :jobs 0 :session-diagnostic-logs])))
+                    (is (str/includes? (:out (invoke fx "explain" (str run)))
+                                       "JVM diagnostic log (may contain thread dump)"))
                     (spit f (pr-str (assoc record :timeout-ms 999)))
                     (is (nil? (:edn (report fx)))))))
               (finally
