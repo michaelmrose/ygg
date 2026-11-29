@@ -4523,6 +4523,9 @@ sys.exit(2)")
             start! (ns-resolve n 'publish-job-start!)
             report! (ns-resolve n 'report-data!)
             await! (ns-resolve n 'await-job-process!)
+            adaptive-await! (ns-resolve n 'await-adaptive-process!)
+            abort-observer (ns-resolve n 'job-abort-observer)
+            publish-abort! (ns-resolve n 'publish-bound-abort!)
             jobs [(assoc (job "a" ["true"]) :timeout-ms 3000)
                   (assoc (job "b" ["true"]) :timeout-ms 3000)]
             opts {:soft-timeout-ms 100 :timeout-factor 2M}
@@ -4572,6 +4575,37 @@ sys.exit(2)")
                 (spit terminal "{}")
                 (is (= :terminal (notice! run manifest "a")))
                 (.delete terminal))))
+          ;; Exercise the coordinator publisher and worker wait on a live
+          ;; process. Publish only once the wait clock reaches the crossing.
+          (let [notice (notice! run manifest "a")
+                ticket {:selection 1
+                        :dispatch ((requiring-resolve 'shard.prompt-broker/dispatch-ticket) notice)}
+                sent? (atom false)
+                process (.start (ProcessBuilder. ^java.util.List ["setsid" "--wait" "--" "sleep" "10"]))]
+            (try
+              (is (= :abort-accepted
+                     (adaptive-await! process 3000
+                                      (fn [ms]
+                                        (when (and (>= ms 100) (compare-and-set! sent? false true))
+                                          (is (= :published (:status (publish-abort! run manifest ticket))))))
+                                      (abort-observer run manifest a "current-worker" started))))
+              (is (.isAlive process) "Arbitration itself does not terminate the child")
+              (is (= :accepted (:decision (edn/read-string
+                                            (slurp (file run "claims" "a" "abort-ack.edn"))))))
+              (let [claim (file run "claims" "a")
+                    publish! (requiring-resolve 'shard.job-abort/publish-termination!)
+                    verified? (requiring-resolve 'shard.job-abort/verified-receipt?)
+                    terminate! (requiring-resolve 'shard.runtime.jvm-session/terminate-owned-subprocess!)
+                    proof (terminate! process)]
+                (is (not (.isAlive process)))
+                (is (not (verified? claim (:dispatch ticket) 3000)))
+                (is (thrown? Exception (publish! claim 3000 (assoc proof :status :unverified))))
+                (is (= :subprocess-group (:scope proof)))
+                (publish! claim 3000 proof)
+                (is (verified? claim (:dispatch ticket) 3000))
+                (is (not (verified? claim (:dispatch ticket) 3001))))
+              (finally (.destroyForcibly process)
+                       (.waitFor process 5 TimeUnit/SECONDS))))
           ;; Exercise the actual subprocess wait seam separately: it observes
           ;; a live child and allows normal completion, or returns timeout.
           (let [observed (atom [])
@@ -4622,6 +4656,34 @@ sys.exit(2)")
                                                             (deliver late {:type :result})
                                                             (Thread/sleep 50))))))
             (finally (deliver late {:type :result}))))))))
+
+(deftest jvm-control-abort-is-distinct-from-hard-timeout
+  (let [exchange (requiring-resolve 'shard.runtime.jvm-session/bounded-exchange!)
+        write-frame (requiring-resolve 'shard.protocol/write-frame!)
+        read-frame (requiring-resolve 'shard.protocol/read-frame!)
+        choose (requiring-resolve 'shard.job-abort/choose)
+        dispatch {:inventory-sha256 "inventory" :id "a" :runtime :jvm
+                  :worker-id "worker" :started-at "2026-01-01T00:00:00Z"
+                  :timeout-ms 3000}
+        crossing (assoc dispatch :soft-deadline-ms 1 :elapsed-ms 1)
+        abort {:format :shard/job-abort-request :version 1 :dispatch dispatch
+               :selection 1 :requested-at "2026-01-01T00:00:01Z"}
+        session {:identity {:worker-id "worker"} :cancelled? (atom false)}
+        request {:type :run :seq 1}
+        release (promise)]
+    (with-redefs-fn {write-frame (fn [& _] nil)
+                     read-frame (fn [& _] @release)}
+      (fn []
+        (try
+          (let [error (try
+                        (exchange session request 3000 nil
+                                  (fn [sample!] (choose dispatch crossing abort (sample!))))
+                        nil
+                        (catch clojure.lang.ExceptionInfo ex (ex-data ex)))]
+            (is (= :job-aborted (:shard.runtime.jvm-session/reason error)))
+            (is (= 1 (:seq error)))
+            (is (false? @(:cancelled? session))))
+          (finally (deliver release {:type :result})))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]

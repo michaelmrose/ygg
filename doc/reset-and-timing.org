@@ -689,3 +689,39 @@ report abort artifacts and receipts. Added focused decision/protocol
 tests for identity mismatch, duplicates, conflicting requests, deadline
 equality, completion, interruption, stale acknowledgement and malformed
 evidence. Full Babashka and native acceptance remain outstanding.
+
+* Adaptive timeout project — revision 10 of 12
+
+Eligible worker waits now connect exact-dispatch abort arbitration to
+subprocess execution and persistent JVM control. Persistent intervention
+requires owned recovery admission. Both waits resample completion and
+monotonic time after request evidence is read. A control reply retains
+its original completion timestamp; a subprocess records its first
+observed exit. A distinct job-aborted JVM exception uses the existing
+bounded diagnostics and verified forced-poison teardown, never the
+worker-wide cancellation flag or response-timeout cause.
+
+Subprocess abort reuses group termination and checks the wrapper and
+group are dead. JVM abort requires the exact owned session and verified
+admitted group evidence before recording immutable termination evidence
+and the staged :aborted receipt. The existing replacement admission
+contract then applies, with a new worker identity and verified source
+revision. Dependents block and independent claims continue. Unverified
+teardown, failed replacement or interruption remains fail-closed.
+
+Basic receipt recognition and bound termination evidence are included
+for continuation. Complete report reconciliation, runtime-specific proof
+binding, history, late requests and public enablement remain revision 11
+work. The gate stays closed. Historical report count keys are preserved.
+Added a regression exercising the coordinator publisher and actual
+subprocess wait. Native admitted JVM, group teardown, replacement, reset
+and full Babashka acceptance are not yet demonstrated.
+
+Subprocess abort specifically uses the admitted-JVM group verification
+helper, not the legacy numeric group signal path. Adaptive publication
+or wait exceptions cannot be downgraded to ordinary execution-error
+receipts. The new fixture exercises actual setsid group teardown and
+receipt refusal before evidence exists; a controlled JVM socket-wait
+fixture checks the separate abort reason and unchanged interruption flag.
+The native reset/shutdown race and owned replacement acceptance remain
+explicit follow-up checks.

@@ -91,7 +91,7 @@
 (defn- outcome-style [status]
   (case status
     (:pass :passed) :pass
-    (:fail :failed :timed-out :execution-error) :fail
+    (:fail :failed :timed-out :aborted :execution-error) :fail
     (:incomplete :blocked :waiting :claimed-without-result) :warn
     :dim))
 (defn- outcome-text [status]
@@ -350,7 +350,7 @@
 ;; A run's manifest is immutable, and the job basket is a directory tree.
 ;; Claim ownership is only for ONE job, never for a worker or its workspace.
 ;; A failed job keeps its claim and receives an immutable terminal result.
-(def ^:private terminal-statuses #{:passed :failed :timed-out :execution-error :blocked})
+(def ^:private terminal-statuses #{:passed :failed :timed-out :aborted :execution-error :blocked})
 
 (defn- read-manifest! [run]
   (let [f (io/file run "jobs.edn")]
@@ -865,6 +865,55 @@
                 (println "SHARD SOFT TIMEOUT OBSERVATION UNAVAILABLE"
                          (:id job) (.getMessage e))))))))))
 
+(declare read-job-starts! read-job-soft-crossings!)
+
+(defn- job-abort-observer [run manifest job worker-id start]
+  (when (= :eligible (get-in manifest [:timeout-policy :jobs (:id job) :soft-state]))
+    (let [id (:id job)
+          claim (io/file run "claims" id)
+          crossing-file (.toPath (io/file claim "soft-timeout.edn"))
+          dispatch {:inventory-sha256 (:inventory-sha256 manifest)
+                    :id id :runtime (:runtime job) :worker-id worker-id
+                    :started-at (str start) :timeout-ms (:timeout-ms job)}
+          crossing (atom nil)
+          state (job-abort/decision-state)]
+      (fn [sample!]
+        (when (and (nil? @crossing)
+                   (Files/exists crossing-file (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))
+          (let [starts (read-job-starts! run manifest {} #{id})]
+            (reset! crossing (get (read-job-soft-crossings! run manifest starts #{id}) id))))
+        (job-abort/decide!
+         state claim dispatch @crossing
+         (fn []
+           (let [sample (sample!)]
+             (assoc sample :interrupted?
+                    (or (:interrupted? sample) @worker-interrupted?)))))))))
+
+(defn- await-adaptive-process! [^Process p timeout-ms observe! decide!]
+  (let [started (System/nanoTime)
+        budget (* 1000000 timeout-ms)
+        completion (atom nil)]
+    (loop []
+      (let [remaining (- budget (- (System/nanoTime) started))
+            wait-ms (long (max 0 (min 100 (quot (+ remaining 999999) 1000000))))
+            done? (.waitFor p wait-ms TimeUnit/MILLISECONDS)
+            elapsed (- (System/nanoTime) started)]
+        (when done? (reset! completion elapsed))
+        (when (and observe! (not done?) (< elapsed budget) (.isAlive p))
+          (observe! (quot elapsed 1000000)))
+        (case (:outcome
+               (decide!
+                (fn []
+                  (when (and (nil? @completion) (not (.isAlive p)))
+                    (reset! completion (- (System/nanoTime) started)))
+                  {:elapsed-ns (- (System/nanoTime) started)
+                   :completion-ns @completion})))
+          :pending (recur)
+          :completed :completed
+          :timed-out :timed-out
+          :abort-accepted :abort-accepted
+          :interrupted (fail! "Worker interrupted during adaptive subprocess wait"))))))
+
 (defn- await-job-process! [^Process p timeout-ms observe!]
   (if-not observe!
     (.waitFor p (long timeout-ms) TimeUnit/MILLISECONDS)
@@ -882,7 +931,7 @@
                   (observe! (quot elapsed 1000000)))
                 (recur)))))))))
 
-(defn- execute! [run job ^java.io.File workspace ^java.io.File logfile worker-env observe!]
+(defn- execute! [run job ^java.io.File workspace ^java.io.File logfile worker-env observe! decide!]
   ;; Run every test in a distinct Linux process session. Record its PGID in
   ;; the run basket; neither a successful exit nor a supervisor signal proves
   ;; that detached descendants have stopped.
@@ -907,45 +956,72 @@
         (reset! active-job-process p)
         (try
           (record-session! run (:id job) p)
-          (let [finished? (await-job-process! p (:timeout-ms job) observe!)]
-            (if finished?
+          (let [outcome (if decide!
+                          (await-adaptive-process! p (:timeout-ms job) observe! decide!)
+                          (if (await-job-process! p (:timeout-ms job) observe!)
+                            :completed :timed-out))]
+            (if (= :completed outcome)
               (let [exit (.exitValue p)]
                 (when (live-in-group? (.pid p))
                   (terminate-group! p))
                 {:status (if (zero? exit) :passed :failed)
                  :exit-code exit
                  :duration-ms (long (/ (- (System/nanoTime) start) 1000000))})
-              (do
-                (terminate-group! p)
-                {:status :timed-out :exit-code nil
-                 :duration-ms (long (/ (- (System/nanoTime) start) 1000000))})))
+              (if (= :abort-accepted outcome)
+                (let [proof (jvm-session/terminate-owned-subprocess! p)
+                      elapsed (long (/ (- (System/nanoTime) start) 1000000))]
+                  (require! (not @worker-interrupted?)
+                            "Worker interrupted during subprocess abort; claim retained")
+                  (job-abort/publish-termination!
+                   (io/file run "claims" (:id job)) elapsed proof)
+                  {:status :aborted :exit-code nil :duration-ms elapsed})
+                (do
+                  (terminate-group! p)
+                  {:status :timed-out :exit-code nil
+                   :duration-ms (long (/ (- (System/nanoTime) start) 1000000))}))))
           (catch Exception ex
             ;; This includes a failure to write the session record. The job
             ;; stays claimed if the process group cannot be confirmed dead.
-            (when (live-in-group? (.pid p)) (terminate-group! p))
+            ;; Do not bypass an adaptive group-ownership refusal via the
+            ;; legacy signal helper. Preserve the original exception.
+            (try
+              (if decide!
+                (when (or (.isAlive p) (live-in-group? (.pid p)))
+                  (jvm-session/terminate-owned-subprocess! p))
+                (when (live-in-group? (.pid p)) (terminate-group! p)))
+              (catch Throwable teardown
+                (when-not (identical? ex teardown)
+                  (.addSuppressed teardown ex))
+                (throw teardown)))
             (throw ex))
           (finally
-            (when-not (live-in-group? (.pid p))
+            (when (and (not (.isAlive p)) (not (live-in-group? (.pid p))))
               (reset! active-job-process nil)))))
       (catch clojure.lang.ExceptionInfo ex
         ;; An unverified process-group termination is never downgraded to a
         ;; ordinary job failure: retaining the clone is mandatory.
         (throw ex))
       (catch Exception ex
-        {:status :execution-error :exit-code nil
-         :error (str (class ex) ": " (.getMessage ex))
-         :duration-ms (long (/ (- (System/nanoTime) start) 1000000))}))))
+        (if decide!
+          ;; Publication or wait failure after an accepted abort cannot
+          ;; become a normal execution-error receipt and permit continuation.
+          (throw (ex-info "Adaptive subprocess execution unresolved; claim retained"
+                          {:job (:id job)} ex))
+          {:status :execution-error :exit-code nil
+           :error (str (class ex) ": " (.getMessage ex))
+           :duration-ms (long (/ (- (System/nanoTime) start) 1000000))})))))
 
 ;; This adapter converts a previously CLAIMED namespace job into a command
 ;; for an already established JVM session. The runtime owns the process;
 ;; Shard owns job identity, claim arbitration, dependencies and reporting.
 ;; The session must be admitted before ANY claims and owned until teardown.
-(defn- persistent-execution! [job session logfile observe!]
+(defn- persistent-execution! [job session logfile observe! decide!]
   (let [started (System/nanoTime)
         namespace (get-in job [:unit :name])
-        reply (if observe!
-                (jvm-session/run! session (:id job) namespace (:timeout-ms job) observe!)
-                (jvm-session/run! session (:id job) namespace (:timeout-ms job)))
+        reply (cond
+                decide! (jvm-session/run! session (:id job) namespace (:timeout-ms job) observe! decide!)
+                observe! (jvm-session/run! session (:id job) namespace (:timeout-ms job) observe!)
+                :else (jvm-session/run! session (:id job) namespace (:timeout-ms job)))
         duration-ms (long (/ (- (System/nanoTime) started) 1000000))]
     ;; A per-job receipt is not the raw JVM stdout/stderr. Long-lived worker
     ;; output is only reliably attributable at the SESSION level; later
@@ -985,10 +1061,28 @@
   (let [dispatch-ns (System/nanoTime)]
     (try
       (persistent-execution! job session logfile
-                             (soft-crossing-observer run manifest job worker-id start))
+                             (soft-crossing-observer run manifest job worker-id start)
+                             (when recover?
+                               (job-abort-observer run manifest job worker-id start)))
       (catch clojure.lang.ExceptionInfo e
         (let [data (ex-data e)]
-          (if (and (not @worker-interrupted?)
+          (cond
+            (and (not @worker-interrupted?)
+                 (= :job-aborted (:shard.runtime.jvm-session/reason data))
+                 (= :run (:type data))
+                 (integer? (:seq data)) (pos? (:seq data)))
+            (if (and recover? (identical? session @active-jvm-session)
+                     (verified-forced-termination? session worker-id))
+              (let [elapsed (long (/ (- (System/nanoTime) dispatch-ns) 1000000))]
+                (job-abort/publish-termination!
+                 (io/file run "claims" (:id job)) elapsed
+                 (assoc (jvm-session/termination-evidence session) :seq (:seq data)))
+                (spit logfile (str "Persistent JVM job aborted by operator; verified forced termination.\n"
+                                   "Raw diagnostics belong to session " worker-id ".\n"))
+                {:status :aborted :exit-code nil :duration-ms elapsed})
+              (throw e))
+
+            (and (not @worker-interrupted?)
                    (= :response-timeout (:shard.runtime.jvm-session/reason data))
                    (= :run (:type data))
                    (integer? (:seq data)) (pos? (:seq data)))
@@ -1010,7 +1104,7 @@
                                        worker-id ".\n"))
                     {:status :timed-out :exit-code nil :duration-ms elapsed})
                 (throw e)))
-            (throw e)))))))
+            :else (throw e)))))))
 
 (defn- run-claimed-job!
   ([run manifest workspace worker-env worker-id job blocked-reason]
@@ -1037,7 +1131,8 @@
                    (do (require! (nil? session)
                                  "Subprocess job cannot use persistent JVM session")
                        (execute! run job workspace logfile worker-env
-                                 (soft-crossing-observer run manifest job worker-id start)))
+                                 (soft-crossing-observer run manifest job worker-id start)
+                                 (job-abort-observer run manifest job worker-id start)))
                    :persistent-jvm
                    (do (require! (some? session)
                                  "Persistent JVM session not admitted; no subprocess fallback"
@@ -1467,7 +1562,7 @@
                                              (and owned? (some? expected-head)))]
                 (recur (System/currentTimeMillis) next
                        (and owned?
-                            (or (= :timed-out status)
+                            (or (#{:timed-out :aborted} status)
                                 (and needs-replacement? (not replace?))))))
               (recur idle-start current needs-replacement?)))
 
@@ -1523,6 +1618,7 @@
   (case status
     (:passed :failed) :completed
     :timed-out :timed-out
+    :aborted :aborted
     :execution-error :execution-error
     :blocked :blocked
     :claimed-without-result :unresolved
@@ -1738,7 +1834,7 @@
       :failed (require! (and (integer? (:exit-code result))
                              (not (zero? (:exit-code result))))
                         "Failed result has zero or absent exit code" {:id id})
-      (:timed-out :execution-error :blocked)
+      (:timed-out :aborted :execution-error :blocked)
       (require! (nil? (:exit-code result))
                 "Non-exit result has an exit code" {:id id})
       (fail! "Invalid job status" {:id id :status status}))
@@ -1895,6 +1991,13 @@
         crossings (read-job-soft-crossings! run manifest starts crossing-ids)]
     (doseq [[id result] results]
       (validate-result! by-id results artifacts id result)
+      (when (= :aborted (:status result))
+        (require! (and (contains? crossings id)
+                       (job-abort/verified-receipt?
+                        (io/file run "claims" id)
+                        (prompt-broker/dispatch-ticket (starts id))
+                        (:duration-ms result)))
+                  "Aborted receipt lacks verified termination evidence" {:id id}))
       (when (and (= :timed-out (:status result))
                  (= :persistent-jvm (runtime-execution manifest (:runtime result))))
         (require! (contains? timeouts id)
@@ -2172,7 +2275,8 @@
                    (- (:total report) (get-in report [:counts :passed]))))
   (println)
   (println (tint :heading "OUTCOMES"))
-  (doseq [status report-status-order
+  (doseq [status (cond-> report-status-order
+                   (contains? (:counts report) :aborted) (conj :aborted))
           :let [n (get-in report [:counts status])]
           :when (or (not= :pass (:overall report)) (pos? n))]
     (println (format "  %s %d" (tint (outcome-style status)

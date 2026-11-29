@@ -169,6 +169,21 @@
             (require-valid! (not (.isAlive process)) :termination-unverified
                             "Sandbox group wrapper has not terminated")))))))
 
+(defn terminate-owned-subprocess!
+  "Verify and terminate a directly owned setsid subprocess group using
+  the same Linux group-ownership checks as admitted JVM teardown.
+  Never call with a process not launched and owned by this worker."
+  [^Process process]
+  (require-valid! (some? process) :termination-unverified
+                  "Missing owned subprocess")
+  (stop-child! process true)
+  (let [pid (.pid process)]
+    (require-valid! (and (not (.isAlive process))
+                         (empty? (group-members! pid)))
+                    :termination-unverified "Owned subprocess group remains live")
+    {:status :verified :mode :forced :scope :subprocess-group
+     :pid pid :process-group pid :exit-code (.exitValue process)}))
+
 (defn- attest-jvm-pid! [session namespace-pid]
   (let [pgid (:process-group session)
         members (group-members! pgid)
@@ -350,6 +365,8 @@
   ([session request timeout-ms]
    (bounded-exchange! session request timeout-ms nil))
   ([session request timeout-ms observe!]
+   (bounded-exchange! session request timeout-ms observe! nil))
+  ([session request timeout-ms observe! decide!]
   (let [^OutputStream out (:output session)
         ^InputStream in (:input session)
         result (promise)
@@ -374,7 +391,28 @@
                    (let [remaining (- deadline (System/nanoTime))
                          wait-ms (long (max 0 (min 100 (quot (+ remaining 999999) 1000000))))
                          reply (deref result wait-ms timeout-value)]
-                     (if (and (= timeout-value reply) (pos? remaining)
+                     (if decide!
+                       (do
+                         (when (and observe! (= timeout-value reply) (not (cancelled? session)))
+                           (let [elapsed (- (System/nanoTime) started)]
+                             (when (and (< elapsed budget) (not (realized? result)))
+                               (observe! (quot elapsed 1000000)))))
+                         (case (:outcome
+                                (decide!
+                                 (fn []
+                                   (let [available (deref result 0 timeout-value)]
+                                     {:elapsed-ns (- (System/nanoTime) started)
+                                      :completion-ns (when (not= timeout-value available)
+                                                       (- (:completed-ns available) started))
+                                      :interrupted? (cancelled? session)}))))
+                           :completed @result
+                           :timed-out timeout-value
+                           :abort-accepted (refuse! :job-aborted "JVM job aborted by operator"
+                                                    {:type (:type request) :seq (:seq request)})
+                           :interrupted (refuse! :cancelled "JVM control command cancelled"
+                                                 {:type (:type request) :seq (:seq request)})
+                           :pending (recur)))
+                       (if (and (= timeout-value reply) (pos? remaining)
                               (< (System/nanoTime) deadline))
                        (do
                          (when (and observe! (not (cancelled? session)))
@@ -382,7 +420,7 @@
                              (when (and (< elapsed budget) (not (realized? result)))
                                (observe! (quot elapsed 1000000)))))
                          (recur))
-                       reply)))]
+                       reply))))]
       (when (cancelled? session)
         (refuse! :cancelled "JVM control command cancelled"
                  {:type (:type request) :seq (:seq request)}))
@@ -596,6 +634,8 @@
   ([session job-id namespace timeout-ms]
    (run! session job-id namespace timeout-ms nil))
   ([session job-id namespace timeout-ms observe!]
+   (run! session job-id namespace timeout-ms observe! nil))
+  ([session job-id namespace timeout-ms observe! decide!]
   (locking session
     (require-valid! (= :active @(:phase session)) :session-not-active
                     "Cannot dispatch to a closed or poisoned JVM session")
@@ -608,7 +648,7 @@
       (require-valid! (not (contains? @(:completed-job-ids session) job-id))
                       :duplicate-job "Job already addressed to this JVM")
       (try
-        (let [reply (->> (bounded-exchange! session request (long timeout-ms) observe!)
+        (let [reply (->> (bounded-exchange! session request (long timeout-ms) observe! decide!)
                          (complete-result! session request))]
           (swap! (:completed-job-ids session) conj job-id)
           (swap! (:next-seq session) inc)
@@ -616,8 +656,8 @@
         (catch Throwable t
           (try
             (when (and (not (cancelled? session))
-                       (= :response-timeout
-                          (:shard.runtime.jvm-session/reason (ex-data t)))
+                       (#{:response-timeout :job-aborted}
+                         (:shard.runtime.jvm-session/reason (ex-data t)))
                        (= :run (:type (ex-data t))))
               (reset! (:phase session) :poisoned)
               (try

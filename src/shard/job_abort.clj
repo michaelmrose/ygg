@@ -60,7 +60,7 @@
         (refuse! "Oversized job abort artifact" {:path (str p)}))
       (with-open [reader (PushbackReader. (StringReader. (slurp (.toFile p))))]
         (let [value (edn/read {:eof ::eof} reader)]
-          (when (or (= ::eof value) (not= ::eof (edn/read {:eof ::eof} reader)))
+          (when (or (not (map? value)) (not= ::eof (edn/read {:eof ::eof} reader)))
             (refuse! "Expected one EDN abort artifact" {:path (str p)}))
           value)))))
 
@@ -159,7 +159,7 @@
   request is acknowledged once while normal execution continues. A malformed
   artifact is an infrastructure error, never permission to abort. The caller
   must provide an already validated soft crossing and a fresh sample, and
-  must perform verified teardown separately. Not yet connected to execution."
+  must perform verified teardown separately."
   [state claim dispatch crossing sample!]
   (locking state
     (if-let [terminal (:terminal @state)]
@@ -174,3 +174,77 @@
         (when terminal?
           (swap! state assoc :terminal choice))
         choice))))
+
+(defn- accepted-ack? [ack request dispatch]
+  (and (map? ack)
+       (= :shard/job-abort-ack (:format ack))
+       (= 1 (:version ack))
+       (valid-request? request)
+       (= request (:request ack))
+       (= dispatch (:dispatch ack) (:dispatch request))
+       (= :accepted (:decision ack))
+       (= :abort-accepted (:outcome ack))
+       (nil? (:completion-ns ack))
+       (integer? (:elapsed-ns ack))
+       (<= 0 (:elapsed-ns ack))
+       (< (:elapsed-ns ack) (*' 1000000 (:timeout-ms dispatch)))
+       (instant? (:decided-at ack))))
+
+(defn- group-proof? [proof dispatch]
+  (and (map? proof)
+       (= :verified (:status proof))
+       (= :forced (:mode proof))
+       (integer? (:pid proof)) (pos? (:pid proof))
+       (= (:pid proof) (:process-group proof))
+       (integer? (:exit-code proof))
+       (case (:scope proof)
+         :subprocess-group true
+         :admitted-process-group
+         (and (= (:worker-id dispatch) (:worker-id proof))
+              (nonblank? (:session-id proof))
+              (nonblank? (:runtime-fingerprint proof))
+              (instant? (:verified-at proof))
+              (integer? (:seq proof)) (pos? (:seq proof)))
+         false)))
+
+(defn publish-termination!
+  "Called only by the worker AFTER verifying its owned group/session is dead.
+  A durable accepted acknowledgement alone cannot authorize a result."
+  [claim duration-ms proof]
+  (let [request (read-request! claim)
+        ack (read-artifact! claim "abort-ack.edn")
+        dispatch (:dispatch request)]
+    (when-not (and (accepted-ack? ack request dispatch)
+                   (group-proof? proof dispatch)
+                   (integer? duration-ms)
+                   (<= (quot (:elapsed-ns ack) 1000000) duration-ms))
+      (refuse! "Abort termination lacks bound acceptance or verified process evidence"
+               {:claim (str claim)}))
+    (let [record {:format :shard/job-abort-termination :version 1
+                  :dispatch dispatch :request request :ack ack
+                  :duration-ms duration-ms :proof proof
+                  :verified-at (str (Instant/now))}]
+      (when-not (= :published (publish-once! claim "abort-termination.edn" record))
+        (refuse! "Abort termination already published" {:claim (str claim)}))
+      record)))
+
+(defn verified-receipt?
+  "Initial receipt guard. Full report reconciliation (including crossing,
+  runtime-specific proof binding and nonterminal request/ack presentation)
+  belongs to the next revision. This does not itself inspect live processes."
+  [claim dispatch duration-ms]
+  (let [request (read-request! claim)
+        ack (read-artifact! claim "abort-ack.edn")
+        record (read-artifact! claim "abort-termination.edn")]
+    (boolean
+     (and (accepted-ack? ack request dispatch)
+          (= :shard/job-abort-termination (:format record))
+          (= 1 (:version record))
+          (= dispatch (:dispatch record))
+          (= request (:request record))
+          (= ack (:ack record))
+          (integer? duration-ms)
+          (= duration-ms (:duration-ms record))
+          (<= (quot (:elapsed-ns ack) 1000000) duration-ms)
+          (instant? (:verified-at record))
+          (group-proof? (:proof record) dispatch)))))
