@@ -598,3 +598,30 @@ action. The CLI remains gated; tests use fixture policies. Regression
 coverage includes deterministic one-shot and hard-bound cases, evidence
 identity/refusal, and controlled subprocess waits. Native execution is
 outstanding.
+
+* Adaptive timeout project — revision 7 of 12
+
+The coordinator now owns a small prompt-broker namespace and polls
+eligible, unresolved job IDs within its existing worker-supervision loop.
+Scans are monotonic and throttled to 500 ms; observed or terminal jobs
+leave the scan. The coordinator reuses the start and crossing evidence
+validators and checks for terminal artifacts before and after reading a
+crossing. The resulting advisory includes job, runtime, exact worker
+identity, last normal duration, elapsed time and remaining hard budget
+AT THE OBSERVATION, not a claim about the current remaining budget.
+The scan is not an execution-liveness or termination authority.
+
+The broker stages a nonblocking, one-reader asynchronous input interface.
+A caller supplies a blocking line reader and an opaque dispatch ticket.
+A daemon thread returns a line, EOF, or input error; the coordinator can
+poll replies without waiting. EOF/error closes input, and close discards
+late replies without closing stdin. A blocked daemon can remain until
+process exit. No terminal reader or abort option is installed yet, and
+the public adaptive CLI remains gated. Revision 8 must implement prompt
+selection, terminal availability, expiration and decline behavior before
+requests can be acted upon. No change to ordinary runs without eligible
+policies, worker execution deadlines, or Gesso.
+
+Added focused broker regressions and extended the evidence fixture to
+check coordinator notice validation and terminal suppression. Babashka
+and native acceptance remain outstanding.

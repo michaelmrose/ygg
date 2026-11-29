@@ -24,7 +24,8 @@
          '[clojure.set :as set]
          '[clojure.string :as str]
          '[shard.runtime.jvm-session :as jvm-session]
-         '[shard.timeout-policy :as timeout-policy])
+         '[shard.timeout-policy :as timeout-policy]
+         '[shard.prompt-broker :as prompt-broker])
 (import '[java.nio.file Files FileAlreadyExistsException LinkOption
           StandardCopyOption Path]
         '[java.nio.file.attribute FileAttribute PosixFilePermissions]
@@ -3158,6 +3159,30 @@
               "A Shard worker exited abnormally; clones retained"
               {:workers outcomes :fatal-workers fatal})))
 
+(defn- read-live-soft-notice! [run manifest id]
+  ;; Advisory scan only: presence of a terminal artifact suppresses a notice,
+  ;; but grants no cleanup or execution authority. Reports validate receipts.
+  (let [claim (io/file run "claims" id)
+        event (io/file claim "soft-timeout.edn")
+        terminal? (fn []
+                    (or (Files/exists (.toPath (io/file run "results" (str id ".edn"))) no-follow)
+                        (Files/exists (.toPath (io/file claim "timeout.edn")) no-follow)))]
+    (cond
+      (terminal?) :terminal
+      (not (Files/exists (.toPath event) no-follow)) nil
+      :else
+      (do
+        (check-artifact! claim true)
+        (let [starts (read-job-starts! run manifest {} #{id})
+              crossing (get (read-job-soft-crossings! run manifest starts #{id}) id)
+              policy (get-in manifest [:timeout-policy :jobs id])]
+          (if (terminal?)
+            :terminal
+            (assoc crossing
+                   :baseline-ms (get-in policy [:baseline :duration-ms])
+                   :remaining-at-crossing-ms (- (:timeout-ms crossing)
+                                                 (:elapsed-ms crossing)))))))))
+
 (defn- execute-workers! [run clones manifest admitted-head]
   (let [;; Exactly one concurrently running worker per writable clone.
         ;; A clone may be reused serially after the previous runtime's
@@ -3168,6 +3193,9 @@
         script (script-command!)
         started (atom [])
         interrupted? (atom false)
+        policies (get-in manifest [:timeout-policy :jobs])
+        broker (when (some #(= :eligible (:soft-state %)) (vals policies))
+                 (prompt-broker/create policies))
         launch! (fn [workspace runtime index phase]
                   ;; Publish the child under the same lock as shutdown's
                   ;; snapshot. No handoff may slip past cancellation.
@@ -3202,7 +3230,14 @@
                             "Shard run interrupted; clones retained")
                   (assert-no-running-sessions! run manifest)
                   exits)
-                (let [finished (->> (vals active)
+                (let [_ (when broker
+                          (doseq [notice (prompt-broker/poll!
+                                          broker (System/nanoTime)
+                                          #(read-live-soft-notice! run manifest %))
+                                  line (prompt-broker/notice-lines notice)]
+                            (println line))
+                          (flush))
+                      finished (->> (vals active)
                                     (filter (fn [{:keys [^Process process]}]
                                               (not (.isAlive process))))
                                     (sort-by :index) vec)]
@@ -3272,9 +3307,11 @@
                 (when-not (identical? ex teardown)
                   (.addSuppressed teardown ex))
                 (throw teardown)))
-            (throw ex))))
+            (throw ex))
+          (finally (when broker (prompt-broker/close! broker)))))
       (fn []
         (reset! interrupted? true)
+        (when broker (prompt-broker/close! broker))
         (binding [*out* *err*]
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
         (locking started (terminate-workers! @started))

@@ -4519,6 +4519,7 @@ sys.exit(2)")
             bind (ns-resolve n 'bind-timeout-policy!)
             resolve-policies (requiring-resolve 'shard.timeout-policy/resolve-policies)
             observe (ns-resolve n 'soft-crossing-observer)
+            notice! (ns-resolve n 'read-live-soft-notice!)
             start! (ns-resolve n 'publish-job-start!)
             report! (ns-resolve n 'report-data!)
             await! (ns-resolve n 'await-job-process!)
@@ -4544,11 +4545,14 @@ sys.exit(2)")
           (let [observer (observe run manifest a "current-worker" started)]
             (observer 99)
             (is (not (exists? event)))
+            (is (nil? (notice! run manifest "a")))
             (observer 100)
             (observer 200)
             (let [original (edn/read-string (slurp event))
                   entry (first (:jobs (report! (str run) false)))]
               (is (= 100 (:elapsed-ms original)))
+              (is (= (assoc original :baseline-ms 20 :remaining-at-crossing-ms 2900)
+                     (notice! run manifest "a")))
               (is (= "current-worker" (:worker-id original)))
               (is (= (str started) (:started-at original)))
               (is (= :claimed-without-result (:status entry)))
@@ -4559,8 +4563,15 @@ sys.exit(2)")
                                (assoc original :elapsed-ms 99)
                                (assoc original :elapsed-ms 3000)]]
                 (spit event (pr-str invalid))
-                (is (thrown? Exception (report! (str run) false))))
-              (spit event (pr-str original))))
+                (is (thrown? Exception (report! (str run) false)))
+                (is (thrown? Exception (notice! run manifest "a"))))
+              (spit event (pr-str original))
+              ;; A terminal artifact suppresses advice, but this scan does
+              ;; not validate it or grant any cleanup authority.
+              (let [terminal (file run "results" "a.edn")]
+                (spit terminal "{}")
+                (is (= :terminal (notice! run manifest "a")))
+                (.delete terminal))))
           ;; Exercise the actual subprocess wait seam separately: it observes
           ;; a live child and allows normal completion, or returns timeout.
           (let [observed (atom [])
