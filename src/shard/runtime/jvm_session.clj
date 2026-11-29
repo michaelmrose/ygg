@@ -347,22 +347,26 @@
   A daemon (rather than Clojure's global future executor) ensures that a
   completed host JVM can exit without waiting for unused executor threads.
   The caller MUST close the socket and poison the child on timeout."
-  [session request timeout-ms]
+  ([session request timeout-ms]
+   (bounded-exchange! session request timeout-ms nil))
+  ([session request timeout-ms observe!]
   (let [^OutputStream out (:output session)
         ^InputStream in (:input session)
         result (promise)
         thread (Thread.
                 (fn []
-                  (deliver result
-                           (try
-                             {:reply (do
-                                       (protocol/write-frame! out request :host-to-worker)
-                                       (protocol/read-frame! in :worker-to-host))}
-                             (catch Throwable t {:failure t}))))
+                  (let [answer (try
+                                 {:reply (do
+                                           (protocol/write-frame! out request :host-to-worker)
+                                           (protocol/read-frame! in :worker-to-host))}
+                                 (catch Throwable t {:failure t}))]
+                    (deliver result (assoc answer :completed-ns (System/nanoTime)))))
                 (str "shard-jvm-control-" (:worker-id (:identity session))))]
     (.setDaemon thread true)
-    (.start thread)
-    (let [deadline (+ (System/nanoTime) (* 1000000 timeout-ms))
+    (let [started (System/nanoTime)
+          budget (* 1000000 timeout-ms)
+          _ (.start thread)
+          deadline (+ started budget)
           answer (loop []
                    (when (cancelled? session)
                      (refuse! :cancelled "JVM control command cancelled"
@@ -372,12 +376,18 @@
                          reply (deref result wait-ms timeout-value)]
                      (if (and (= timeout-value reply) (pos? remaining)
                               (< (System/nanoTime) deadline))
-                       (recur)
+                       (do
+                         (when (and observe! (not (cancelled? session)))
+                           (let [elapsed (- (System/nanoTime) started)]
+                             (when (and (< elapsed budget) (not (realized? result)))
+                               (observe! (quot elapsed 1000000)))))
+                         (recur))
                        reply)))]
       (when (cancelled? session)
         (refuse! :cancelled "JVM control command cancelled"
                  {:type (:type request) :seq (:seq request)}))
-      (when (= timeout-value answer)
+      (when (or (= timeout-value answer)
+                (>= (- (:completed-ns answer) started) budget))
         (refuse! :response-timeout "Timed out awaiting JVM control reply"
                  {:type (:type request) :seq (:seq request)}))
       (when-let [failure (:failure answer)]
@@ -385,7 +395,7 @@
       (when-not (:reply answer)
         (refuse! :unexpected-eof "JVM control socket closed before reply"
                  {:type (:type request) :seq (:seq request)}))
-      (:reply answer))))
+      (:reply answer)))))
 
 (defn- verify-reply!
   [session request reply expected-type]
@@ -583,7 +593,9 @@
   Ordinary assertion failure is :result with :failed status and does not
   poison a healthy session. An execution error is NOT silently a pass.
   A lost/malformed/late response poisons the session and is thrown."
-  [session job-id namespace timeout-ms]
+  ([session job-id namespace timeout-ms]
+   (run! session job-id namespace timeout-ms nil))
+  ([session job-id namespace timeout-ms observe!]
   (locking session
     (require-valid! (= :active @(:phase session)) :session-not-active
                     "Cannot dispatch to a closed or poisoned JVM session")
@@ -596,7 +608,7 @@
       (require-valid! (not (contains? @(:completed-job-ids session) job-id))
                       :duplicate-job "Job already addressed to this JVM")
       (try
-        (let [reply (->> (bounded-exchange! session request (long timeout-ms))
+        (let [reply (->> (bounded-exchange! session request (long timeout-ms) observe!)
                          (complete-result! session request))]
           (swap! (:completed-job-ids session) conj job-id)
           (swap! (:next-seq session) inc)
@@ -617,7 +629,7 @@
             (finally
               ;; Even a failed or interrupted diagnostic MUST reach teardown.
               (poison-after-failure! session t)))
-          (throw t))))))
+          (throw t)))))))
 
 (defn stop!
   "Request an orderly JVM shutdown and verify its exit status.

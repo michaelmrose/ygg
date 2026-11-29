@@ -129,3 +129,18 @@
 (defn coverage [policies]
   (merge (zipmap [:disabled :no-history :hard-precedes :eligible] (repeat 0))
          (frequencies (map :soft-state (vals policies)))))
+
+(defn crossing-observer
+  "Return a dispatch-local one-shot observer, or nil for an ineligible policy.
+  The caller supplies elapsed monotonic milliseconds only while awaiting
+  execution, never during admission, teardown or after a terminal reply.
+  A delayed observation at/after the hard deadline is deliberately ignored."
+  [policy notify!]
+  (when (= :eligible (:soft-state policy))
+    (let [emitted? (atom false)
+          soft (:soft-deadline-ms policy)
+          hard (:hard-timeout-ms policy)]
+      (fn [elapsed-ms]
+        (when (and (integer? elapsed-ms) (<= soft elapsed-ms) (< elapsed-ms hard)
+                   (compare-and-set! emitted? false true))
+          (notify! elapsed-ms))))))

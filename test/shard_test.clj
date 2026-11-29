@@ -4511,6 +4511,107 @@ sys.exit(2)")
           (is (zero? @probes))
           (is (empty? (seq (.listFiles (file (:run fx) "claims"))))))))))
 
+(deftest soft-crossing-observation-is-bound-to-exact-dispatch-and-not-terminal
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            n (-> (:worker embedded) meta :ns)
+            bind (ns-resolve n 'bind-timeout-policy!)
+            resolve-policies (requiring-resolve 'shard.timeout-policy/resolve-policies)
+            observe (ns-resolve n 'soft-crossing-observer)
+            start! (ns-resolve n 'publish-job-start!)
+            report! (ns-resolve n 'report-data!)
+            await! (ns-resolve n 'await-job-process!)
+            jobs [(assoc (job "a" ["true"]) :timeout-ms 3000)
+                  (assoc (job "b" ["true"]) :timeout-ms 3000)]
+            opts {:soft-timeout-ms 100 :timeout-factor 2M}
+            run (:run fx)]
+        (enumerate! fx jobs)
+        (let [legacy (read-manifest fx)
+              baseline {:run-id "run-prior" :inventory-sha256 (:inventory-sha256 legacy)
+                        :receipt "results/a.edn" :job-id "a" :runtime :jvm
+                        :unit {:type :namespace} :execution :subprocess
+                        :worker-id "prior" :completed-at "2026-10-28T00:00:01Z"
+                        :status :passed :duration-ms 20}
+              manifest (bind legacy opts (resolve-policies (:jobs legacy) opts {"a" baseline}))
+              [a b] (:jobs manifest)
+              started (java.time.Instant/now)
+              event (file run "claims" "a" "soft-timeout.edn")]
+          (spit (file run "jobs.edn") (pr-str manifest))
+          (.mkdir (file run "claims" "a"))
+          (start! run manifest a "current-worker" started)
+          (is (nil? (observe run manifest b "current-worker" started)))
+          (let [observer (observe run manifest a "current-worker" started)]
+            (observer 99)
+            (is (not (exists? event)))
+            (observer 100)
+            (observer 200)
+            (let [original (edn/read-string (slurp event))
+                  entry (first (:jobs (report! (str run) false)))]
+              (is (= 100 (:elapsed-ms original)))
+              (is (= "current-worker" (:worker-id original)))
+              (is (= (str started) (:started-at original)))
+              (is (= :claimed-without-result (:status entry)))
+              (is (= :unresolved (:execution-outcome entry)))
+              (is (= 100 (get-in entry [:soft-timeout-evidence :elapsed-ms])))
+              (is (not (exists? (file run "results" "a.edn"))))
+              (doseq [invalid [(assoc original :worker-id "wrong")
+                               (assoc original :elapsed-ms 99)
+                               (assoc original :elapsed-ms 3000)]]
+                (spit event (pr-str invalid))
+                (is (thrown? Exception (report! (str run) false))))
+              (spit event (pr-str original))))
+          ;; Exercise the actual subprocess wait seam separately: it observes
+          ;; a live child and allows normal completion, or returns timeout.
+          (let [observed (atom [])
+                process (.start (ProcessBuilder. ^java.util.List ["sleep" "0.5"]))]
+            (try
+              (is (true? (await! process 3000
+                                 (fn [ms] (swap! observed conj ms)))))
+              (is (seq @observed))
+              (is (zero? (.exitValue process)))
+              (finally (when (.isAlive process) (.destroyForcibly process)))))
+          (let [process (.start (ProcessBuilder. ^java.util.List ["sleep" "10"]))]
+            (try
+              (is (false? (await! process 150 (fn [_] nil))))
+              (finally (.destroyForcibly process)
+                       (.waitFor process 5 TimeUnit/SECONDS)))))))))
+
+(deftest jvm-control-observation-continues-and-preserves-hard-budget
+  (let [exchange (requiring-resolve 'shard.runtime.jvm-session/bounded-exchange!)
+        write-frame (requiring-resolve 'shard.protocol/write-frame!)
+        read-frame (requiring-resolve 'shard.protocol/read-frame!)
+        observe-once (requiring-resolve 'shard.timeout-policy/crossing-observer)
+        session {:identity {:worker-id "control-test"} :cancelled? (atom false)}
+        request {:type :run :seq 1}
+        policy {:soft-state :eligible :soft-deadline-ms 1 :hard-timeout-ms 3000}
+        events (atom [])
+        release (promise)]
+    (with-redefs-fn {write-frame (fn [& _] nil)
+                     read-frame (fn [& _] @release)}
+      (fn []
+        (is (= {:type :result}
+               (exchange session request 3000
+                         (observe-once policy (fn [ms]
+                                                (swap! events conj ms)
+                                                (deliver release {:type :result}))))))
+        (is (= 1 (count @events)))))
+    ;; A late reply released from inside a deliberately delayed observer
+    ;; cannot be accepted after the original budget expires.
+    (let [late (promise)]
+      (with-redefs-fn {write-frame (fn [& _] nil)
+                       read-frame (fn [& _] @late)}
+        (fn []
+          (try
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Timed out awaiting JVM control reply"
+                                  (exchange session request 500
+                                            (observe-once (assoc policy :hard-timeout-ms 500)
+                                                          (fn [_]
+                                                            (Thread/sleep 550)
+                                                            (deliver late {:type :result})
+                                                            (Thread/sleep 50))))))
+            (finally (deliver late {:type :result}))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

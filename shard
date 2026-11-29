@@ -834,7 +834,53 @@
         true)
       (finally (Files/deleteIfExists log)))))
 
-(defn- execute! [run job ^java.io.File workspace ^java.io.File logfile worker-env]
+(defn- soft-crossing-observer [run manifest job worker-id start]
+  (let [policy (get-in manifest [:timeout-policy :jobs (:id job)])]
+    (timeout-policy/crossing-observer
+      policy
+      (fn [elapsed-ms]
+        ;; Notification is advisory, not a terminal receipt or cancellation.
+        ;; A publication failure must not turn a healthy job into a failure.
+        (when-not @worker-interrupted?
+          (try
+            (let [dir (.toPath (io/file run "claims" (:id job)))
+                  tmp (.resolve dir (str ".soft-timeout." (UUID/randomUUID) ".tmp"))
+                  dest (.resolve dir "soft-timeout.edn")]
+              (try
+                (spit (.toFile tmp)
+                      (canonical-edn {:format :shard/job-soft-timeout :version 1
+                                      :inventory-sha256 (:inventory-sha256 manifest)
+                                      :id (:id job) :runtime (:runtime job)
+                                      :worker-id worker-id :started-at (str start)
+                                      :observed-at (str (Instant/now))
+                                      :timeout-ms (:timeout-ms job)
+                                      :soft-deadline-ms (:soft-deadline-ms policy)
+                                      :elapsed-ms elapsed-ms}))
+                (Files/createLink dest tmp)
+                (finally (Files/deleteIfExists tmp))))
+            (catch Exception e
+              (binding [*out* *err*]
+                (println "SHARD SOFT TIMEOUT OBSERVATION UNAVAILABLE"
+                         (:id job) (.getMessage e))))))))))
+
+(defn- await-job-process! [^Process p timeout-ms observe!]
+  (if-not observe!
+    (.waitFor p (long timeout-ms) TimeUnit/MILLISECONDS)
+    (let [started (System/nanoTime)
+          budget (* 1000000 timeout-ms)]
+      (loop []
+        (let [remaining (- budget (- (System/nanoTime) started))]
+          (if (<= remaining 0)
+            false
+            (if (.waitFor p (long (min 100 (quot (+ remaining 999999) 1000000)))
+                          TimeUnit/MILLISECONDS)
+              true
+              (let [elapsed (- (System/nanoTime) started)]
+                (when (and (< elapsed budget) (.isAlive p))
+                  (observe! (quot elapsed 1000000)))
+                (recur)))))))))
+
+(defn- execute! [run job ^java.io.File workspace ^java.io.File logfile worker-env observe!]
   ;; Run every test in a distinct Linux process session. Record its PGID in
   ;; the run basket; neither a successful exit nor a supervisor signal proves
   ;; that detached descendants have stopped.
@@ -859,8 +905,7 @@
         (reset! active-job-process p)
         (try
           (record-session! run (:id job) p)
-          (let [finished? (.waitFor p (long (:timeout-ms job))
-                                    TimeUnit/MILLISECONDS)]
+          (let [finished? (await-job-process! p (:timeout-ms job) observe!)]
             (if finished?
               (let [exit (.exitValue p)]
                 (when (live-in-group? (.pid p))
@@ -893,10 +938,12 @@
 ;; for an already established JVM session. The runtime owns the process;
 ;; Shard owns job identity, claim arbitration, dependencies and reporting.
 ;; The session must be admitted before ANY claims and owned until teardown.
-(defn- persistent-execution! [job session logfile]
+(defn- persistent-execution! [job session logfile observe!]
   (let [started (System/nanoTime)
         namespace (get-in job [:unit :name])
-        reply (jvm-session/run! session (:id job) namespace (:timeout-ms job))
+        reply (if observe!
+                (jvm-session/run! session (:id job) namespace (:timeout-ms job) observe!)
+                (jvm-session/run! session (:id job) namespace (:timeout-ms job)))
         duration-ms (long (/ (- (System/nanoTime) started) 1000000))]
     ;; A per-job receipt is not the raw JVM stdout/stderr. Long-lived worker
     ;; output is only reliably attributable at the SESSION level; later
@@ -935,7 +982,8 @@
 (defn- execute-with-timeout-evidence! [run manifest job session logfile worker-id start recover?]
   (let [dispatch-ns (System/nanoTime)]
     (try
-      (persistent-execution! job session logfile)
+      (persistent-execution! job session logfile
+                             (soft-crossing-observer run manifest job worker-id start))
       (catch clojure.lang.ExceptionInfo e
         (let [data (ex-data e)]
           (if (and (not @worker-interrupted?)
@@ -986,7 +1034,8 @@
                    :subprocess
                    (do (require! (nil? session)
                                  "Subprocess job cannot use persistent JVM session")
-                       (execute! run job workspace logfile worker-env))
+                       (execute! run job workspace logfile worker-env
+                                 (soft-crossing-observer run manifest job worker-id start)))
                    :persistent-jvm
                    (do (require! (some? session)
                                  "Persistent JVM session not admitted; no subprocess fallback"
@@ -1626,6 +1675,37 @@
                         "Timeout evidence predates job start" {:id id})
               [id record])))))
 
+(defn- read-job-soft-crossings! [run manifest starts crossing-ids]
+  (into {}
+        (for [id crossing-ids
+              :let [f (io/file run "claims" id "soft-timeout.edn")]]
+          (do
+            (check-artifact! f false)
+            (let [record (read-edn! (slurp f) "soft timeout observation")
+                  start (get starts id)
+                  policy (get-in manifest [:timeout-policy :jobs id])
+                  binding-keys [:inventory-sha256 :id :runtime :worker-id
+                                :started-at :timeout-ms]]
+              (require! (and (map? record)
+                             (= (set (keys record))
+                                (into (set binding-keys)
+                                      [:format :version :observed-at :elapsed-ms
+                                       :soft-deadline-ms]))
+                             (= :shard/job-soft-timeout (:format record))
+                             (= 1 (:version record))
+                             (some? start)
+                             (= (select-keys start binding-keys)
+                                (select-keys record binding-keys))
+                             (= :eligible (:soft-state policy))
+                             (= (:soft-deadline-ms policy) (:soft-deadline-ms record))
+                             (integer? (:elapsed-ms record))
+                             (<= (:soft-deadline-ms policy) (:elapsed-ms record))
+                             (< (:elapsed-ms record) (:hard-timeout-ms policy)))
+                        "Invalid soft timeout observation" {:id id})
+              ;; Wall timestamps are descriptive, not the elapsed-time clock.
+              (parse-instant! (:observed-at record) :observed-at id)
+              [id record])))))
+
 (defn- validate-result! [by-id results artifacts id result]
   (let [job (by-id id)
         deps (:depends-on job)
@@ -1805,8 +1885,12 @@
         timeout-ids (into #{} (filter #(Files/exists
                                         (.toPath (io/file run "claims" % "timeout.edn"))
                                         no-follow)) (:claims artifacts))
+        crossing-ids (into #{} (filter #(Files/exists
+                                         (.toPath (io/file run "claims" % "soft-timeout.edn"))
+                                         no-follow)) (:claims artifacts))
         starts (read-job-starts! run manifest results (:claims artifacts))
-        timeouts (read-job-timeouts! run manifest results starts timeout-ids)]
+        timeouts (read-job-timeouts! run manifest results starts timeout-ids)
+        crossings (read-job-soft-crossings! run manifest starts crossing-ids)]
     (doseq [[id result] results]
       (validate-result! by-id results artifacts id result)
       (when (and (= :timed-out (:status result))
@@ -1851,6 +1935,10 @@
                                      (->> (:session-logs artifacts)
                                           (filter #(= (:worker-id (starts id)) (:worker-id %)))
                                           (map #(str "logs/" (:name %))) sort vec))
+                              (contains? crossings id)
+                              (assoc :soft-timeout-evidence
+                                     (select-keys (crossings id)
+                                                  [:observed-at :elapsed-ms :soft-deadline-ms]))
                               (contains? starts id)
                               (assoc :start-evidence (select-keys (starts id)
                                                                  [:started-at :worker-id :timeout-ms]))

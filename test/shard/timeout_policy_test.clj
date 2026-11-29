@@ -111,3 +111,21 @@
     (is (= :no-history (get-in resolved ["c" :soft-state])))
     (is (= {:hard-timeout-ms 900000 :soft-state :disabled :soft-deadline-ms nil}
            (get (policy/resolve-policies jobs {} baselines) "a")))))
+
+(deftest crossing-observer-is-once-only-and-hard-deadline-bounded
+  (let [events (atom [])
+        eligible {:soft-state :eligible :soft-deadline-ms 5000 :hard-timeout-ms 15000}
+        observe (policy/crossing-observer eligible #(swap! events conj %))]
+    (doseq [ms [0 4999 5000 5001 14999 15000 16000]] (observe ms))
+    (is (= [5000] @events))
+    (doseq [state [:disabled :no-history :hard-precedes]]
+      (is (nil? (policy/crossing-observer (assoc eligible :soft-state state) identity))))
+    (let [late (policy/crossing-observer eligible #(swap! events conj %))]
+      (late 15000)
+      (late 15001)
+      (is (= [5000] @events)))
+    (let [other (policy/crossing-observer eligible #(swap! events conj %))]
+      (other 4999)
+      (is (= [5000] @events))
+      (other 5100)
+      (is (= [5000 5100] @events)))))

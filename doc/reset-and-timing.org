@@ -571,3 +571,30 @@ is implemented; coverage for enabled policies is exercised through
 fixtures for now. New regressions cover version-1 compatibility,
 version-2 round trips, tampering even with recomputed digests, and refusal
 before admission. Babashka execution remains outstanding.
+
+* Adaptive timeout project — revision 6 of 12
+
+Both execution modes now have a dispatch-local monotonic observation path.
+The subprocess wait polls only when a soft policy is eligible; persistent
+JVM control polling invokes an optional observer only while awaiting a
+run reply. The original hard budget is retained, not restarted after
+observation. A pure one-shot observer permits a crossing only at or after
+the soft threshold and strictly before the hard deadline. No detection
+takes place during queueing, session admission or teardown. Polling has
+up to approximately 100 ms granularity (plus scheduling latency), so
+near-hard crossings may be skipped. No user input is read by workers.
+
+An advisory soft-timeout.edn is published exclusively within the claimed
+job directory using the same hard-link pattern as start evidence.
+It binds inventory, job, runtime, worker, exact dispatch start, effective
+hard deadline, soft threshold and monotonic elapsed milliseconds.
+The report validates it against the start and frozen policy, but never
+classifies it as a hard timeout or terminal result. Observation publication
+failure is logged rather than aborting the job. A filesystem write is
+synchronous like other claim evidence; no terminal response is awaited.
+A natural completion can race observation publication; the forthcoming
+coordinator must recheck liveness and exact identity before offering any
+action. The CLI remains gated; tests use fixture policies. Regression
+coverage includes deterministic one-shot and hard-bound cases, evidence
+identity/refusal, and controlled subprocess waits. Native execution is
+outstanding.
