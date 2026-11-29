@@ -68,5 +68,55 @@ class ResetProcessTests(unittest.TestCase):
                     p.wait(timeout=5)
                     p.stdout.close()
 
+    @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'Linux pidfds required')
+    def test_graceful_supervisor_shutdown_precedes_descendant_signals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bb, shard = root/'bb', root/'shard'
+            bb.symlink_to(sys.executable)
+            shard.write_text(
+                'import subprocess, signal, sys, time\n'
+                'p = subprocess.Popen([sys.executable,"-c","import time; time.sleep(90)"])\n'
+                'def shutdown(*args):\n'
+                '    time.sleep(.5)\n'
+                '    print("child alive" if p.poll() is None else "child killed early", flush=True)\n'
+                '    if p.poll() is None: p.terminate()\n'
+                '    p.wait(timeout=5)\n'
+                '    sys.exit(0)\n'
+                'signal.signal(signal.SIGTERM, shutdown)\n'
+                'print("ready", flush=True)\n'
+                'time.sleep(90)\n')
+            proc = subprocess.Popen([str(bb), str(shard), 'run'], cwd=root,
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual('ready', proc.stdout.readline().strip())
+                subprocess.run([sys.executable, str(HELPER), str(root), str(shard)],
+                               check=True, timeout=70)
+                self.assertEqual('child alive', proc.stdout.readline().strip())
+                self.assertEqual(0, proc.wait(timeout=5))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                proc.stdout.close()
+
+    @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'Linux pidfds required')
+    def test_unknown_clone_user_refuses_reset_without_signalling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            clone = root/'.ygg'/'workers'/'1'
+            clone.mkdir(parents=True)
+            proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(90)'], cwd=clone)
+            try:
+                result = subprocess.run([sys.executable, str(HELPER), str(root), str(root/'shard')],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn('unverified processes using worker clones', result.stderr)
+                self.assertIsNone(proc.poll())
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
 if __name__ == '__main__':
     unittest.main()

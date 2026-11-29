@@ -239,6 +239,17 @@
   (close-quietly! (:channel session))
   (close-quietly! (:listener session)))
 
+(defn request-cancellation!
+  "Nonblocking cancellation intent; deliberately does not take the command
+  lock. The command wait observes this flag and performs normal teardown."
+  [session]
+  (when-let [flag (:cancelled? session)]
+    (reset! flag true))
+  nil)
+
+(defn- cancelled? [session]
+  (when-let [flag (:cancelled? session)] @flag))
+
 (defn- cleanup-socket! [session]
   (when-let [^Path dir (:socket-dir session)]
     (Files/deleteIfExists (.resolve dir "control.sock"))
@@ -348,7 +359,21 @@
                 (str "shard-jvm-control-" (:worker-id (:identity session))))]
     (.setDaemon thread true)
     (.start thread)
-    (let [answer (deref result timeout-ms timeout-value)]
+    (let [deadline (+ (System/nanoTime) (* 1000000 timeout-ms))
+          answer (loop []
+                   (when (cancelled? session)
+                     (refuse! :cancelled "JVM control command cancelled"
+                              {:type (:type request) :seq (:seq request)}))
+                   (let [remaining (- deadline (System/nanoTime))
+                         wait-ms (long (max 0 (min 100 (quot (+ remaining 999999) 1000000))))
+                         reply (deref result wait-ms timeout-value)]
+                     (if (and (= timeout-value reply) (pos? remaining)
+                              (< (System/nanoTime) deadline))
+                       (recur)
+                       reply)))]
+      (when (cancelled? session)
+        (refuse! :cancelled "JVM control command cancelled"
+                 {:type (:type request) :seq (:seq request)}))
       (when (= timeout-value answer)
         (refuse! :response-timeout "Timed out awaiting JVM control reply"
                  {:type (:type request) :seq (:seq request)}))
@@ -521,6 +546,7 @@
                                :input (Channels/newInputStream ^SocketChannel @channel)
                                :output (Channels/newOutputStream ^SocketChannel @channel)
                                :phase (atom :starting)
+                               :cancelled? (atom false)
                                :termination (atom {:status :pending})
                                :process-termination (atom nil)
                                :process-group (when admitted? (.pid ^Process @process))
@@ -574,7 +600,8 @@
           reply)
         (catch Throwable t
           (try
-            (when (and (= :response-timeout
+            (when (and (not (cancelled? session))
+                       (= :response-timeout
                           (:shard.runtime.jvm-session/reason (ex-data t)))
                        (= :run (:type (ex-data t))))
               (reset! (:phase session) :poisoned)
@@ -619,6 +646,7 @@
 (defn abort!
   "Force a poisoned session to stop; production mode verifies group cleanup."
   [session]
+  (request-cancellation! session)
   (locking session
     (when-not (= :stopped @(:phase session))
       (poison! session))

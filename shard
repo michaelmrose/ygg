@@ -1267,6 +1267,9 @@
                                  :else nil))) unclaimed)
             now (System/currentTimeMillis)]
         (cond
+          @worker-interrupted?
+          (fail! "Worker interrupted; remaining claims retained")
+
           (empty? outstanding)
           (do (println "SHARD WORKER DONE" worker-id) (flush))
 
@@ -1319,7 +1322,9 @@
            ;; then retry the abort; never discard an unsafe live session.
            (locking active-jvm-session
              (when-let [current @active-jvm-session]
-               (close-owned-jvm-session! current)
+               (if @worker-interrupted?
+                 (jvm-session/abort! current)
+                 (close-owned-jvm-session! current))
                (reset! active-jvm-session nil)))))))))
 ;; Reporting reads only completed, immutable results. It never claims jobs,
 ;; releases claims, retries work, or mutates an active run.
@@ -2759,7 +2764,7 @@
   (doseq [{:keys [^Process process]} workers]
     (when (.isAlive process) (.destroy process)))
   (doseq [{:keys [^Process process]} workers]
-    (when-not (.waitFor process 7 TimeUnit/SECONDS)
+    (when-not (.waitFor process 35 TimeUnit/SECONDS)
       (.destroyForcibly process)
       (.waitFor process 3 TimeUnit/SECONDS))))
 
@@ -2818,14 +2823,23 @@
         specs (worker-specs clones (:jobs manifest) (:estimated-ms schedule))
         script (script-command!)
         started (atom [])
-        interrupted? (atom false)]
+        interrupted? (atom false)
+        launch! (fn [workspace runtime index phase]
+                  ;; Publish the child under the same lock as shutdown's
+                  ;; snapshot. No handoff may slip past cancellation.
+                  (locking started
+                    (require! (not @interrupted?)
+                              "Shard run interrupted before worker launch; clones retained")
+                    (let [worker (if (zero? phase)
+                                   (start-worker! script run workspace runtime index admitted-head)
+                                   (start-worker! script run workspace runtime index admitted-head phase))]
+                      (swap! started conj worker)
+                      worker)))]
     (register-shutdown-hook!
       (fn []
         (try
           (let [active (reduce (fn [active {:keys [index workspace runtime]}]
-                                 (let [worker (start-worker! script run workspace
-                                                             runtime index admitted-head)]
-                                   (swap! started conj worker)
+                                 (let [worker (launch! workspace runtime index 0)]
                                    (assoc active index worker)))
                                (sorted-map) specs)]
             ;; Poll all children, not a sequential wait on stack index 1.
@@ -2893,9 +2907,7 @@
                                                               (contains? results (:id %)))
                                                         (:jobs manifest))))
                                    (let [phase (inc (get phase-map index 0))
-                                         worker (start-worker! script run workspace
-                                                               target index admitted-head phase)]
-                                     (swap! started conj worker)
+                                         worker (launch! workspace target index phase)]
                                      (println "SHARD WORKER HANDOFF" index
                                               (name runtime) "->" (name target)
                                               "phase" phase)
@@ -2916,7 +2928,7 @@
         (reset! interrupted? true)
         (binding [*out* *err*]
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
-        (terminate-workers! @started)
+        (locking started (terminate-workers! @started))
         (try (assert-no-running-sessions! run manifest)
              (catch Exception ex
                (binding [*out* *err*]
@@ -3179,6 +3191,9 @@
             #(worker! run-dir workspace runtime idle-ms stack-index)
             (fn []
               (reset! worker-interrupted? true)
+              ;; Wake an in-flight command before waiting for either lock.
+              (when-let [session @active-jvm-session]
+                (jvm-session/request-cancellation! session))
               ;; Serialize shutdown with replacement admission. The flag is
               ;; set before waiting, so admission checks observe cancellation.
               (locking active-jvm-session

@@ -103,18 +103,31 @@ def scoped(proc, root, script):
             and any(opts[j:j+3] == ('--bind', chdir, chdir) for j in range(len(opts)-2)))
 
 
+def supervisor(proc, root, script):
+    args = shard_args(proc, script)
+    return bool(args and args[0] in ('run', 'worker')
+                and scoped(proc, root, script))
+
+
+def in_worker_tree(root, cwd):
+    return bool(re.match(re.escape(root + '/.ygg/workers/') +
+                         r'[1-9][0-9]*(?:/|$| \(deleted\)$)', cwd))
+
+
 def stop(root, script):
     if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
         raise RuntimeError('reset requires Linux pidfds (Python 3.9+ and Linux 5.3+)')
     # Check the kernel capability even on an idle workspace.
     os.close(os.pidfd_open(os.getpid()))
     tracked = {}  # (pid,start) -> (pidfd, Proc, safe-to-signal)
+    signalled = {}  # actual TERM delivery time for each identity
+    supervisors = set()
     protected = {'sudo', 'zfs', 'ygg'}
     me = os.getpid()
     try:
         start = time.monotonic()
         quiet_since = None
-        while time.monotonic() - start < 25:
+        while time.monotonic() - start < 60:
             procs = scan()
             # Do not target reset itself or any of its ancestors.
             ancestors = {me}
@@ -142,6 +155,10 @@ def stop(root, script):
                 protected_pids.update(more)
             for pid in selected:
                 p = procs[pid]
+                if supervisor(p, root, script):
+                    supervisors.add((pid, p.start))
+            for pid in selected:
+                p = procs[pid]
                 key = (pid, p.start)
                 if key in tracked:
                     continue
@@ -159,29 +176,45 @@ def stop(root, script):
                 may_signal = (current.uid == os.getuid() and bool(current.argv)
                               and pid not in protected_pids and not (names & protected))
                 tracked[key] = (fd, current, may_signal)
-                if may_signal:
-                    try:
-                        signal.pidfd_send_signal(fd, signal.SIGTERM)
-                        print(f'reset: TERM pid {pid}', flush=True)
-                    except ProcessLookupError:
-                        pass
             live = []
-            for fd, p, may_signal in tracked.values():
+            now = time.monotonic()
+            # Give Shard's own shutdown hooks the first opportunity to close
+            # transports and verify process-group teardown. Retain pidfds for
+            # every descendant even if it is subsequently reparented.
+            for key, (fd, p, may_signal) in tracked.items():
                 poll = select.poll()
                 poll.register(fd, select.POLLIN)
                 if poll.poll(0):
                     continue
                 live.append(p.pid)
-                if may_signal and p.pid not in protected_pids and time.monotonic() - start >= 8:
-                    # The pidfd identifies the original process, but it may
-                    # have exec'd a privileged command since the first probe.
-                    current = read_proc(p.pid)
-                    if (current and current.start == p.start and current.uid == os.getuid()
-                            and current.argv and not ({os.path.basename(x) for x in current.argv[:3]} & protected)):
+                if not may_signal or p.pid in protected_pids:
+                    continue
+                # Recheck identity and privileges before every signal.
+                current = read_proc(p.pid)
+                if not (current and current.start == p.start and current.uid == os.getuid()
+                        and current.argv and not ({os.path.basename(x) for x in current.argv[:3]} & protected)):
+                    continue
+                if key not in signalled:
+                    if key in supervisors or now - start >= 35 or not any(
+                            (q.pid, q.start) in supervisors
+                            for q in procs.values()):
                         try:
-                            signal.pidfd_send_signal(fd, signal.SIGKILL)
+                            signal.pidfd_send_signal(fd, signal.SIGTERM)
+                            signalled[key] = now
+                            print(f'reset: TERM pid {p.pid}', flush=True)
                         except ProcessLookupError:
                             pass
+                elif now - signalled[key] >= (35 if key in supervisors else 8):
+                    try:
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            # Unknown processes using a worker clone are not targets, but
+            # their presence must prevent a successful reset.
+            unexplained = [p.pid for p in procs.values()
+                           if in_worker_tree(root, p.cwd) and p.pid not in selected]
+            if unexplained:
+                raise RuntimeError(f'unverified processes using worker clones: {unexplained}; clones retained')
             if not live and not selected:
                 quiet_since = quiet_since or time.monotonic()
                 if time.monotonic() - quiet_since >= .5:

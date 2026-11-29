@@ -342,6 +342,33 @@ timeout and associated raw logs. A nonzero first worker exit instead
 cancels the sibling even if earlier receipts were valid. This exercises
 coordinator polling and cancellation, not native JVM replacement or ZFS.
 
+* Cancellation and reset during recovery
+
+Cancellation intent is independent of the JVM command lock. The control
+wait checks it at intervals of at most 100 ms rather than waiting out the
+job deadline; cancelled commands poison the session and never become
+confirmed deadline failures. Cancellation also suppresses new diagnostic
+requests and replacement admission. The worker shutdown hook signals
+cancellation before taking the ownership lock and then aborts the latest
+owned session. Final cleanup uses forced abort rather than orderly stop
+when interrupted.
+
+Reset tracks repository-scoped supervisors and their descendants using
+pidfds before signalling. Supervisors receive TERM first. Descendant
+signals are deferred while supervisors are alive, up to a 35-second
+grace period; each descendant receives its own eight-second TERM grace.
+Reset has a 60-second overall bound and refuses unexplained processes
+whose readable working directory is inside a worker clone. It never
+signals such unknown processes. The coordinator allows up to 35 seconds
+for each worker shutdown before escalating. These are conservative
+bounds, not proof that arbitrary processes cannot access a clone; existing
+lock, dataset and non-forced unmount checks remain mandatory.
+
+Regression coverage checks cancellation of a live JVM command with a
+30-minute deadline, supervisor-first reset ordering, and refusal to
+signal an unexplained clone user. Native sandbox validation remains
+separate.
+
 * Regression checks
 
 #+begin_src sh

@@ -4040,6 +4040,61 @@ sys.exit(2)")
                     (.destroyForcibly ^Process process)
                     (.waitFor ^Process process 5 TimeUnit/SECONDS)))))))))))
 
+(deftest persistent-command-cancellation-wakes-long-deadline
+  (let [cp (not-empty (System/getenv "SHARD_TEST_JVM_CLASSPATH"))
+        require-native? (= "1" (System/getenv "SHARD_TEST_REQUIRE_JVM"))]
+    (cond
+      cp
+      (with-fixture
+        (fn [fx]
+          (let [src (file (:base fx) "cancel-src")
+                classpath (str cp java.io.File/pathSeparator
+                               (.getCanonicalPath (file (System/getProperty "user.dir") "src"))
+                               java.io.File/pathSeparator (.getCanonicalPath src))
+                runtime (persistent-runtime (persistent-java-command classpath))
+                embedded (persistent-shard-namespace!)
+                vars (owned-session-vars embedded)
+                cancel (requiring-resolve 'shard.runtime.jvm-session/request-cancellation!)
+                proof (requiring-resolve 'shard.runtime.jvm-session/termination-evidence)
+                session (atom nil)
+                answer (promise)
+                thread (atom nil)]
+            (.mkdirs src)
+            (persistent-fixture-ns! src "shard.cancel-test"
+                                    "(deftest waiting (Thread/sleep 60000) (is true))")
+            (try
+              (reset! session (persistent-session! fx (:session-command runtime)
+                                                    (persistent-fingerprint embedded runtime)
+                                                    "cancel.1"))
+              (reset! thread
+                      (doto (Thread. (fn []
+                                       (deliver answer
+                                                (try
+                                                  ((:run vars) @session "a" "shard.cancel-test" 1800000)
+                                                  (catch Throwable t t)))))
+                        (.setDaemon true)
+                        (.start)))
+              ;; The command thread holds the session lock; cancellation must
+              ;; not wait behind the thirty-minute command deadline.
+              (let [deadline (+ (System/nanoTime) 5000000000)]
+                (loop []
+                  (when (and (not= "TIMED_WAITING" (str (.getState ^Thread @thread)))
+                             (< (System/nanoTime) deadline))
+                    (Thread/sleep 10)
+                    (recur))))
+              (is (= "TIMED_WAITING" (str (.getState ^Thread @thread))))
+              (cancel @session)
+              (let [outcome (deref answer 10000 ::timeout)]
+                (is (= :cancelled (:shard.runtime.jvm-session/reason (ex-data outcome))))
+                (is (= :verified (:status (proof @session))))
+                (is (not (.isAlive ^Process (:process @session)))))
+              (finally
+                (when @session
+                  ((:abort vars) @session))
+                (when @thread (.join ^Thread @thread 1000)))))))
+      require-native? (is false "Missing mandatory JVM cancellation fixture classpath")
+      :else (println "SKIP persistent-command-cancellation-wakes-long-deadline"))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))
