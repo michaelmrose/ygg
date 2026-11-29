@@ -3438,6 +3438,88 @@ sys.exit(2)")
           (is (= (first expected)
                  (preference (:run fx) manifest :jvm 1))))))))
 
+(deftest scheduling-inherits-transitive-dependency-priority-without-inflating-load
+  (let [embedded (persistent-shard-namespace!)
+        ns (-> (:worker embedded) meta :ns)
+        ranks (ns-resolve ns 'dependency-priorities)
+        normalize (ns-resolve ns 'normalize-queues)
+        score (ns-resolve ns 'score-queues)
+        jobs [(job "root" ["true"])
+              (job "left" ["true"] ["root"])
+              (job "right" ["true"] ["root"])
+              (job "hung" ["true"] ["left" "right"])
+              (job "ordinary" ["true"])]
+        estimated {"root" 5 "left" 20 "right" 30 "hung" 1000 "ordinary" 2000}
+        risks {"hung" 2}
+        expected {"root" [2 1035] "left" [2 1020] "right" [2 1030]
+                  "hung" [2 1000] "ordinary" [0 2000]}
+        actual (ranks jobs estimated risks)
+        queues [["ordinary" "hung" "root"] ["left" "right"]]
+        ordered (normalize queues estimated risks actual)]
+    (is (= expected actual))
+    (is (= expected (ranks (reverse jobs) estimated risks)))
+    (is (= [["root" "hung" "ordinary"] ["right" "left"]] ordered))
+    (is (= (score queues estimated) (score ordered estimated)))
+    (is (= {} (ranks [(first jobs)] estimated risks)))
+    (is (thrown? Exception (ranks jobs (dissoc estimated "left") risks)))))
+
+(deftest scheduling-promotes-expensive-prerequisites-across-stacks-and-runtimes
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            prepare (ns-resolve ns 'prepare-schedule)
+            preference (ns-resolve ns 'schedule-for-worker!)
+            jobs [(job "cheap" ["true"])
+                  (job "unrelated" ["true"])
+                  (job "small" ["true"])
+                  (assoc (job "expensive" ["true"] ["cheap"]) :runtime :node)]
+            estimates {"cheap" 10 "unrelated" 1000 "small" 50 "expensive" 9000}
+            specs [{:index 1 :runtime :jvm} {:index 2 :runtime :jvm}
+                   {:index 3 :runtime :node}]]
+        (enumerate-runtimes! fx jobs)
+        (let [manifest (read-manifest fx)
+              run (:run fx)
+              path (file run "schedule.edn")
+              prepared (prepare (:project fx) manifest specs
+                                {:history [] :estimated estimates :timeout-priorities {}})
+              schedule (assoc prepared :queues [["unrelated"] ["small" "cheap"] ["expensive"]])]
+          (is (= [0 9010] (get-in prepared [:dependency-priorities "cheap"])))
+          (is (= estimates (:estimated-ms prepared)))
+          (spit path (pr-str schedule))
+          (is (= ["cheap" "unrelated" "small"] (preference run manifest :jvm 1)))
+          (is (= ["cheap" "unrelated" "small"] (preference run manifest :jvm nil)))
+          (is (= ["expensive"] (preference run manifest :node 3)))
+          (spit path (pr-str (assoc-in schedule [:dependency-priorities "cheap"] [0 1])))
+          (is (thrown? Exception (preference run manifest :jvm 1)))
+          (spit path (pr-str (dissoc schedule :dependency-priorities)))
+          (is (= ["unrelated" "small" "cheap"] (preference run manifest :jvm 1))))))))
+
+(deftest scheduling-prerequisite-priority-still-requires-successful-receipts
+  (with-fixture
+    (fn [fx]
+      (let [embedded (persistent-shard-namespace!)
+            ns (-> (:worker embedded) meta :ns)
+            prepare (ns-resolve ns 'prepare-schedule)
+            jobs [(job "a-dependent" ["bash" "-c" "touch forbidden"] ["z-parent"])
+                  (job "m-ordinary" ["true"])
+                  (job "z-parent" ["false"])]
+            estimates {"a-dependent" 9000 "m-ordinary" 1000 "z-parent" 10}]
+        (enumerate! fx jobs)
+        (let [manifest (read-manifest fx)
+              schedule (prepare (:project fx) manifest [{:index 1 :runtime :jvm}]
+                                {:history [] :estimated estimates
+                                 :timeout-priorities {"a-dependent" 1}})]
+          (spit (file (:run fx) "schedule.edn") (pr-str schedule))
+          (let [r (worker fx)
+                statuses (into {} (map (juxt :id :status) (vals (results fx))))]
+            (is (= 0 (:exit r)) (:out r))
+            (is (= {"a-dependent" :blocked "z-parent" :failed "m-ordinary" :passed}
+                   statuses))
+            (is (not (exists? (file (:workspace fx) "forbidden"))))
+            (is (= ["z-parent" "m-ordinary"]
+                   (mapv second (re-seq #"(?m)^SHARD JOB START (\S+) " (:out r)))))))))))
+
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'shard-test)]
     (when (pos? (+ fail error)) (System/exit 1))))

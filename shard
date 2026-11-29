@@ -2103,14 +2103,50 @@
      :estimated (into {} (for [{:keys [id]} jobs]
                            [id (long (max 1 (get observed id default-ms)))]))}))
 
-(defn- normalize-queues [queues estimated priorities]
-  ;; Local search and warm starts optimize membership, not dispatch order.
-  ;; Reordering within each stack leaves both balance metrics unchanged.
-  (mapv (fn [queue]
-          (vec (sort-by (fn [id]
-                          [(- (get priorities id 0)) (- (estimated id)) id])
-                        queue)))
-        queues))
+(defn- dependency-priorities [jobs estimated priorities]
+  ;; The inventory has already been checked for unknown edges and cycles.
+  ;; Memoize the longest remaining path in the dependent direction. Shared
+  ;; descendants are not summed, and priority does not inflate job duration.
+  ;; No-edge inventories retain ordinary own-stack dispatch preferences.
+  (if-not (some (comp seq :depends-on) jobs)
+    {}
+    (let [ids (set (map :id jobs))
+          _ (require! (and (map? estimated)
+                           (every? (fn [id]
+                                     (let [ms (get estimated id)]
+                                       (and (integer? ms) (pos? ms))))
+                                   ids))
+                      "Dependency priorities require positive duration estimates")
+          children (reduce (fn [acc {:keys [id depends-on]}]
+                             (reduce #(update %1 %2 (fnil conj []) id)
+                                     acc depends-on))
+                           {} jobs)
+          memo (atom {})]
+      (letfn [(rank [id]
+                (if-let [cached (get @memo id)]
+                  cached
+                  (let [downstream (mapv rank (get children id []))
+                        risk (reduce max (get priorities id 0) (map first downstream))
+                        path (+' (estimated id) (reduce max 0 (map second downstream)))
+                        result [risk path]]
+                    (swap! memo assoc id result)
+                    result)))]
+        (doseq [id (sort ids)] (rank id))
+        @memo))))
+
+(defn- normalize-queues
+  ([queues estimated priorities]
+   (normalize-queues queues estimated priorities {}))
+  ([queues estimated priorities dependency-ranks]
+   ;; Local search and warm starts optimize membership, not dispatch order.
+   ;; Reordering within each stack leaves both balance metrics unchanged.
+   (mapv (fn [queue]
+           (vec (sort-by (fn [id]
+                           (let [[risk path] (get dependency-ranks id
+                                                  [(get priorities id 0) (estimated id)])]
+                             [(- risk) (- path) id]))
+                         queue)))
+         queues)))
 
 (defn- prepare-schedule
   ([root manifest specs]
@@ -2132,13 +2168,15 @@
                    warm fresh)
          origin (if (= initial warm) :warm-start :lpt)
          improved (improve-queues initial specs estimated)
-         ordered (normalize-queues improved estimated timeout-priorities)]
+         dependency-ranks (dependency-priorities jobs estimated timeout-priorities)
+         ordered (normalize-queues improved estimated timeout-priorities dependency-ranks)]
      {:format schedule-format :version 1
       :inventory-sha256 (:inventory-sha256 manifest)
       :worker-count (count specs)
       :runtimes (mapv :runtime specs)
       :queues ordered
       :timeout-priorities (or timeout-priorities {})
+      :dependency-priorities dependency-ranks
       :estimated-ms estimated
       :estimated-makespan-ms (first (score-queues ordered estimated))
       :origin origin})))
@@ -2190,13 +2228,28 @@
                                (= runtime (:runtime
                                            (first (filter #(= id (:id %)) (:jobs manifest))))))))
                 "Worker schedule does not match the immutable job inventory")
-      (let [own (if index (nth queues (dec index)) [])
+      (let [dependency-ranks (if (contains? schedule :dependency-priorities)
+                               (let [expected (dependency-priorities (:jobs manifest)
+                                                                     (:estimated-ms schedule)
+                                                                     priorities)]
+                                 (require! (= expected (:dependency-priorities schedule))
+                                           "Worker dependency priorities disagree with inventory")
+                                 expected)
+                               {})
+            own (if index (nth queues (dec index)) [])
             all-other (->> (mapcat identity queues)
                            (remove (set own))
                            (filter (set (map :id (filter #(= runtime (:runtime %))
                                                       (:jobs manifest)))))
                            (sort-by (fn [id] [(- (get (:estimated-ms schedule) id 0)) id])))]
-        (prioritize-timeouts (concat own all-other) priorities)))))
+        (if (seq dependency-ranks)
+          ;; Cross-stack and cross-runtime prerequisites need the same global
+          ;; rank. Stable ties preserve the own-stack/steal preference.
+          (vec (sort-by (fn [id]
+                          (let [[risk path] (dependency-ranks id)]
+                            [(- risk) (- path)]))
+                        (concat own all-other)))
+          (prioritize-timeouts (concat own all-other) priorities))))))
 
 ;; Run orchestration is separate from work claiming. Shard provisions verified
 ;; Ygg workspaces, publishes one immutable basket and a preferred stack plan,

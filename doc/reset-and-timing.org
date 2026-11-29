@@ -165,9 +165,31 @@ The published schedule now reflects this ordering. Workers continue to
 prefer higher-risk jobs across compatible stacks; at equal risk they
 prefer their normalized own stack, then steal in descending duration order.
 Legacy schedules retain their stored order within equal-risk own-stack
-jobs. Prerequisite checks can still defer any not-ready job. Propagating
-priority to prerequisites and safe worker continuation remain subsequent
-changes.
+jobs. Prerequisite checks can still defer any not-ready job.
+
+* Dependency-aware dispatch priority
+
+For inventories with prerequisite edges, a memoized traversal in the
+dependent direction assigns each job a pair: the highest confirmed timeout
+count reachable through its descendants (including itself), and the
+longest estimated execution path starting at that job (including its own
+duration). Multiple dependent branches use a maximum, not a sum. This
+propagates urgency transitively through diamonds and across runtimes without
+charging downstream work to a prerequisite's own duration estimate.
+
+The resulting :dependency-priorities map is published with the schedule.
+Workers recompute it from the immutable job inventory and the published
+estimates and timeout counts, rejecting mismatches. Final stacks sort by
+descending inherited risk, descending path duration, and job ID. For these
+dependency-bearing schedules, dispatch considers that same rank across
+compatible stacks; ties preserve own-stack preference. Inventories with no
+edges retain the existing own-stack ordering at equal timeout risk, and
+legacy schedules without dependency priorities remain readable.
+
+A prerequisite is never bypassed: only existing successful receipts unlock
+execution. A failed prerequisite still blocks its dependents. Rank does not
+change runtime compatibility, allocation, timeout deadlines or claim
+ownership. Safe worker continuation remains subsequent work.
 
 * Regression checks
 
