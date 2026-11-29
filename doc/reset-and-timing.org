@@ -958,3 +958,39 @@ No public feature enablement. Babashka, Clojure CLI, Bubblewrap and ZFS
 are absent in the review environment. The Clojure tests have not run.
 Recommend stopping implementation here until execution feedback is
 available. No Gesso changes.
+
+* Adaptive timeout project — revision 18: opt-in public enablement
+
+The explicit --soft-timeout argument is now sufficient to enable adaptive
+intervention. Earlier gated status descriptions in the revision history
+above describe the former implementation, not current availability.
+The production coordinator enables the existing dispatch-bound broker;
+the worker still arbitrates against its monotonic hard deadline and
+requires verified teardown before publishing an aborted receipt. No
+compatible normal history means no prompt. A threshold at or beyond the
+hard deadline means no prompt. Without a recognized console, crossing
+notices are advisory and stdin is not read. Without --soft-timeout,
+ordinary execution remains unchanged. No extra environment flag.
+
+Example from a Gesso checkout with the updated bb.edn dispatcher:
+
+#+begin_src sh
+bb test -n 6 --timeout 15m --soft-timeout 5m --timeout-factor 2
+#+end_src
+
+Direct Shard invocation for Gesso:
+
+#+begin_src sh
+shard run --workers 6 --timeout 15m --soft-timeout 5m --timeout-factor 2
+#+end_src
+
+The default factor is 2. Updated both help texts, removed the old refusal
+assertion, added a public CLI no-history test, and changed the real-worker
+acceptance fixture to exercise the production coordinator's default arity
+with only console input and fixture environment substituted. Public
+enablement is an explicit user decision, not a claim that native
+acceptance has passed. Babashka, Clojure CLI, Bubblewrap and ZFS remain
+unavailable in the review environment; static delimiter checks only.
+Run bb test, bb test:terminal and SHARD_TEST_REQUIRE_ADAPTIVE_NATIVE=1
+bb test from the Ygg repository on a configured Linux host. No further
+Gesso changes in this revision.

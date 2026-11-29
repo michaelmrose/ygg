@@ -4251,11 +4251,10 @@ sys.exit(2)")
             (.destroyForcibly process)
             (.waitFor process 5 TimeUnit/SECONDS)))))))
 
-(deftest adaptive-timeout-cli-parses-with-soft-execution-gated
+(deftest adaptive-timeout-cli-parses-and-validates-options
   (let [embedded (persistent-shard-namespace!)
         ns (-> (:worker embedded) meta :ns)
-        parse (ns-resolve ns 'parse-run-options!)
-        run (ns-resolve ns 'run!)]
+        parse (ns-resolve ns 'parse-run-options!)]
     (is (= {:workers 6 :scope nil} (parse ["--workers" "6"])))
     (is (= {:workers 6 :scope "jvm" :hard-timeout-ms 900000
             :soft-timeout-ms 300000 :timeout-factor 2M}
@@ -4278,9 +4277,7 @@ sys.exit(2)")
                   ["--timeout-factor" "1" "--soft-timeout" "5m"]
                   ["--timeout-factor" "2" "--timeout-factor" "3" "--soft-timeout" "5m"]
                   ["--scope" "jvm" "--namespace" "model" "--timeout" "5m"]]]
-      (is (thrown? Exception (parse (into ["--workers" "1"] args))) (pr-str args)))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Adaptive soft timeouts are not enabled yet"
-                          (run (parse ["--workers" "1" "--soft-timeout" "5m"]))))))
+      (is (thrown? Exception (parse (into ["--workers" "1"] args))) (pr-str args)))))
 
 (deftest hard-timeout-override-is-bound-to-validated-inventory
   (with-fixture
@@ -4363,6 +4360,30 @@ sys.exit(2)")
         (is (= 2000 (get-in entries ["a-slow" :start-evidence :timeout-ms])))
         (is (= :blocked (get-in entries ["b-dependent" :status])))
         (is (= :passed (get-in entries ["c-independent" :status])))))))
+
+(deftest public-adaptive-cli-runs-without-history
+  (with-fixture
+    (fn [fx]
+      (git-project! fx [(job "a" ["true"])])
+      (let [env (ygg-shim! fx)
+            r (exec! (:project fx)
+                     [(:bb fx) (:shard fx) "run" "--workers" "1"
+                      "--timeout" "10s" "--soft-timeout" "100ms"
+                      "--timeout-factor" "2" "--inventory" (:bb fx) "inventory.clj"]
+                     env 45000)
+            run (file (:project fx) ".ygg" "runs" "run-fixed-mock-run")
+            manifest (edn/read-string (slurp (file run "jobs.edn")))
+            policy (get-in manifest [:timeout-policy :jobs "a"])]
+        (is (= 0 (:exit r)) (:out r))
+        (is (str/includes? (:out r) "SHARD SOFT TIMEOUT COVERAGE eligible 0 no-history 1 hard-precedes 0"))
+        (is (str/includes? (:out r) "SHARD CLEANED"))
+        (is (= :no-history (:soft-state policy)))
+        (is (= 10000 (:hard-timeout-ms policy)))
+        (is (= 100 (:soft-minimum-ms policy)))
+        (is (= 2M (:timeout-factor policy)))
+        (is (nil? (:soft-deadline-ms policy)))
+        (is (not (exists? (file run "claims" "a" "soft-timeout.edn"))))
+        (is (not (exists? (file run "claims" "a" "abort-request.edn"))))))))
 
 (deftest adaptive-history-selects-most-recent-compatible-normal-receipt
   (with-fixture
@@ -4850,6 +4871,8 @@ sys.exit(2)")
               start-worker! (ns-resolve n 'start-worker!)
               real-start @start-worker!
               script-command! (ns-resolve n 'script-command!)
+              console-reader (requiring-resolve 'shard.prompt-broker/console-reader)
+              emit-event! (ns-resolve n 'emit-prompt-event!)
               verify-groups! (ns-resolve n 'assert-no-running-sessions!)
               complete-report! (ns-resolve n 'complete-run-report!)
               live-group? (ns-resolve n 'live-in-group?)
@@ -4870,16 +4893,17 @@ sys.exit(2)")
           (let [outcomes
                 (with-redefs-fn
                   {script-command! (constantly command)
+                   console-reader (fn [] (constantly "y"))
+                   emit-event! #(swap! events conj %)
                    start-worker! (fn [& args]
                                    (let [child (apply real-start args)]
                                      (reset! worker (:process child))
                                      child))}
                   (fn []
+                    ;; Exercise the public coordinator's default arity,
+                    ;; including its decision to enable intervention.
                     (execute! run [{:mountpoint (str (:workspace fx))}]
-                              manifest nil
-                              {:intervention-ready? true
-                               :reader-factory (fn [] (constantly "y"))
-                               :emit! #(swap! events conj %)})))
+                              manifest nil)))
                 exit (.exitValue ^Process @worker)
                 receipts (into {} (map (juxt :id identity)) (vals (results fx)))
                 result (report fx)

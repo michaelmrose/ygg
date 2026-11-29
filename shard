@@ -3449,7 +3449,7 @@
 (defn- execute-workers!
   ([run clones manifest admitted-head]
    (execute-workers! run clones manifest admitted-head
-                     {:intervention-ready? false
+                     {:intervention-ready? true
                       :reader-factory prompt-broker/console-reader
                       :emit! emit-prompt-event!}))
   ([run clones manifest admitted-head
@@ -3466,8 +3466,8 @@
         policies (get-in manifest [:timeout-policy :jobs])
         broker (when (some #(= :eligible (:soft-state %)) (vals policies))
                  (prompt-broker/create policies))
-        ;; No stdin reader is invoked before the complete abort path is
-        ;; enabled. Detect the actual console, not piped standard input.
+        ;; No reader without an eligible policy. Detect the actual console,
+        ;; not piped standard input; workers retain final deadline authority.
         reader (when broker (reader-factory))
         launch! (fn [workspace runtime index phase]
                   ;; Publish the child under the same lock as shutdown's
@@ -3796,10 +3796,6 @@
     report))
 
 (defn- run! [opts]
-  ;; Incremental implementation gate: never silently ignore an accepted
-  ;; deadline override or advertise an unavailable intervention mechanism.
-  (require! (not (contains? opts :soft-timeout-ms))
-            "Adaptive soft timeouts are not enabled yet")
   (let [root (.getCanonicalFile (io/file (System/getProperty "user.dir")))
         _ (ensure-root-basket! root)]
     (with-run-lock! root
@@ -3968,8 +3964,10 @@
             (println "       shard run --workers N [timeout options] --inventory COMMAND ARG ...")
             (println "Timeout options:")
             (println "  --timeout DURATION       Override every selected job's hard deadline (e.g. 15m)")
-            (println "  --soft-timeout DURATION  Minimum adaptive prompt time (not enabled yet)")
-            (println "  --timeout-factor FACTOR  Decimal multiplier > 1 (default 2)"))
+            (println "  --soft-timeout DURATION  Enable adaptive prompts, with this minimum elapsed time")
+            (println "  --timeout-factor FACTOR  Decimal multiplier > 1 (default 2)")
+            (println "  Prompt at max(minimum, factor * latest normal duration), only before the hard deadline.")
+            (println "  No compatible history: no prompt. Without a terminal: advisory only."))
         (run! (parse-run-options! (rest args))))
 
       "gesso-inventory"

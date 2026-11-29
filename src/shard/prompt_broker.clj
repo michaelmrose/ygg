@@ -70,7 +70,7 @@
 (defn request-input!
   "Stage one identity-bound line read, without blocking the coordinator.
   read-line! is an injected blocking terminal reader. It must not mutate
-  coordinator/worker state. The production reader is separately gated."
+  coordinator/worker state. The production reader requires a console."
   [broker ticket read-line!]
   (let [input (:input broker)
         waiting {:status :reading :ticket ticket}]
@@ -189,7 +189,7 @@
   current? is an advisory dispatch-liveness predicate, not kill authority.
   emit! receives presentation events. A nil reader is unattended mode.
   When intervention-ready? is false, never read stdin or advertise abort.
-  A true value is a test seam until the worker abort protocol is integrated.
+  Production enables intervention for eligible dispatches; tests may disable it.
   Return at most one identity-bound intent; the caller must revalidate it."
   [broker now-ns notices current? read-line! intervention-ready? emit!]
   (let [interactive? (and read-line! intervention-ready?
