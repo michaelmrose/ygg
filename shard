@@ -9,6 +9,7 @@
 ;;        ./shard gesso-inventory [GESSO-ROOT]  ; EDN on stdout
 ;;        ./shard run --workers N [--scope SCOPE | --path TEST-PATH]
 ;;        ./shard run --workers N --inventory COMMAND ARG ...  ; generic projects
+;;        ./shard run --workers N --assurance-run RUN.edn       ; Gesso frozen selection
 ;; The executable runs from a project's clone, not necessarily from the Ygg
 ;; repository. Resolve Shard's OWN namespaces from the executable location;
 ;; never assume the project's bb.edn includes Ygg's src/ path.
@@ -26,7 +27,8 @@
          '[shard.runtime.jvm-session :as jvm-session]
          '[shard.timeout-policy :as timeout-policy]
          '[shard.prompt-broker :as prompt-broker]
-         '[shard.job-abort :as job-abort])
+         '[shard.job-abort :as job-abort]
+         '[shard.assurance-selection :as assurance-selection])
 (import '[java.nio.file Files FileAlreadyExistsException LinkOption
           StandardCopyOption Path]
         '[java.nio.file.attribute FileAttribute PosixFilePermissions]
@@ -3609,7 +3611,7 @@
     (cond
       (empty? args)
       (do (require! (some? n)
-                    "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]")
+                    "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ... | --assurance-run RUN.edn]")
           (require! (<= (count (filter some? [scope path namespace])) 1)
                     "--scope, --path, and --namespace are mutually exclusive")
           (merge (cond-> {:workers n :scope scope}
@@ -3651,6 +3653,9 @@
       (let [updated (timeout-policy/add-option timeout-opts (first args) (second args))]
         (recur (subvec args 2) n scope path namespace updated))
 
+      (= "--assurance-run" (first args))
+      (assurance-selection/parse-selection! n scope path namespace timeout-opts (rest args))
+
       (= "--inventory" (first args))
       (do (require! (and (some? n) (nil? scope) (nil? path) (nil? namespace))
                     "Cannot combine --inventory with --scope, --path, or --namespace")
@@ -3659,7 +3664,7 @@
             (merge {:workers n :inventory-command cmd}
                    (timeout-policy/finish-options timeout-opts))))
 
-      :else (fail! "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ...]"))))
+      :else (fail! "Usage: shard run --workers N [--timeout DURATION] [--soft-timeout DURATION [--timeout-factor FACTOR]] [--scope SCOPE | --namespace NS | --path TEST-PATH | --inventory COMMAND ARG ... | --assurance-run RUN.edn]"))))
 
 (def ^:private supported-gesso-scopes
   #{"all" "quick" "jvm" "formal" "cljs" "node" "node:choreo" "node:browser"
@@ -3690,16 +3695,19 @@
   ;; Besides discovering and validating every job, it balances provisional
   ;; workers using historical timings before any clones are provisioned.
   (let [discovered (run-inventory! root
-                     (if prepared?
-                       ["bb" "script/gesso_test.clj" "inventory:prepared"
-                        (if (or (:path opts) (:namespace opts)) "jvm" (or (:scope opts) "all"))]
-                       (or (:inventory-command opts)
-                           (default-inventory-command root))))
+                     (cond
+                        (:assurance-run opts) (assurance-selection/inventory-command opts)
+                        prepared? ["bb" "script/gesso_test.clj" "inventory:prepared"
+                                   (if (or (:path opts) (:namespace opts)) "jvm" (or (:scope opts) "all"))]
+                        :else (or (:inventory-command opts)
+                                  (default-inventory-command root))))
         inventory (cond
                     (:namespace opts) (namespace-inventory! (:namespace opts) discovered)
                     (:path opts) (path-inventory! root (:path opts) discovered)
                     :else discovered)
-        _ (when prepared? (verify-prepared-jobs! (:jobs inventory)))
+        _ (cond
+            (:assurance-run opts) (assurance-selection/verify-inventory! head inventory read-edn!)
+            prepared? (verify-prepared-jobs! (:jobs inventory)))
         provisional-status {:snapshot-guid "pending-source-snapshot"}
         ;; Validate the repository's original deadlines before replacing them.
         ;; In particular, an override must not mask an absent or invalid
@@ -3802,6 +3810,7 @@
       (fn []
         (let [head (source-revision! root)
               gesso? (gesso-project? root)
+              _ (assurance-selection/validate-selection! gesso? opts)
               _ (require! (or gesso? (and (nil? (:scope opts)) (nil? (:path opts))
                                    (nil? (:namespace opts))))
                           "--scope/--namespace/--path requires a Gesso project with prepared inventory")
@@ -3870,7 +3879,8 @@
                             (canonical-edn (cond-> {:format :shard/source :version 1
                                             :git-head head
                                             :preflight preflight
-                                            :scope (when (and gesso? (not (:path opts)) (not (:namespace opts)))
+                                            :scope (when (and gesso? (not (:assurance-run opts))
+                                                              (not (:path opts)) (not (:namespace opts)))
                                                      (or (:scope opts) "all"))
                                             :path (:path opts)
                                             :namespace (:namespace opts)
@@ -3878,6 +3888,7 @@
                                             :ygg-snapshot (:snapshot status)
                                             :inventory-sha256 (:inventory-sha256 manifest)
                                             :clones clones}
+                                             (:assurance-run opts) (assoc :selection :gesso-assurance)
                                              (:hard-timeout-override-ms preparation)
                                              (assoc :hard-timeout-override-ms
                                                     (:hard-timeout-override-ms preparation)
