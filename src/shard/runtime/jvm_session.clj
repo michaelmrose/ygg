@@ -75,7 +75,7 @@
             i (.lastIndexOf raw ")")
             _ (require-valid! (pos? i) :proc-unavailable "Malformed process status")
             fields (str/split (subs raw (+ i 2)) #"\s+")
-            _ (require-valid! (>= (count fields) 3) :proc-unavailable "Malformed process group")
+            _ (require-valid! (>= (count fields) 20) :proc-unavailable "Malformed process group")
             text (Files/readString status)
             pid-line (some #(when (str/starts-with? % "NSpid:") %)
                            (str/split-lines text))
@@ -110,19 +110,34 @@
                     :termination-unverified "Group signal helper did not exit")
     (zero? (.exitValue p))))
 
+(defn- live-group-leader [^Process process]
+  (when (.isAlive process)
+    (let [pid (.pid process)
+          details (proc-details pid)]
+      (when (and details (= pid (:pgid details))
+                 (not (#{"Z" "X"} (:state details)))
+                 (.isAlive process))
+        (select-keys details [:pid :pgid :start-ticks])))))
+
 (defn- verify-group-leader! [^Process process]
-  (let [pid (.pid process)]
-    ;; setsid may not have execed when ProcessBuilder.start returns. Wait
-    ;; briefly for the new PGID, never signal an unverified inherited group.
-    (loop [attempt 0]
-      (let [details (proc-details pid)]
-        (cond
-          (and details (= pid (:pgid details))) pid
-          (or (not (.isAlive process)) (>= attempt 100))
-          (refuse! :group-unverified
-                   "Bubblewrap wrapper did not establish its own process group"
-                   {:pid pid})
-          :else (do (Thread/sleep 10) (recur (inc attempt))))))))
+  ;; setsid may not have execed when ProcessBuilder.start returns.
+  (loop [attempt 0]
+    (if-let [leader (live-group-leader process)]
+      leader
+      (if (or (not (.isAlive process)) (>= attempt 100))
+        (refuse! :group-unverified
+                 "Bubblewrap wrapper did not establish its own process group"
+                 {:pid (.pid process)})
+        (do (Thread/sleep 10) (recur (inc attempt)))))))
+
+(defn- signal-owned-group! [^Process process leader signal]
+  ;; The original observation is not sufficient after a wait or group scan.
+  ;; A dead/replaced wrapper cannot authorize another numeric group signal.
+  ;; This is a point check, not an atomic kernel group-identity capability.
+  (require-valid! (= leader (live-group-leader process))
+                  :termination-unverified
+                  "Sandbox group ownership changed; refusing further signal")
+  (signal-group! signal (:pgid leader)))
 
 (defn- stop-child!
   "Terminate a test child directly, or a production process group; refuse
@@ -141,23 +156,23 @@
           (require-valid! (empty? (group-members! pgid))
                           :termination-unverified
                           "Sandbox wrapper exited with unverified live group; refusing signal")
-          (do
-            (try
-              (verify-group-leader! process)
-              (catch Throwable t
-                ;; Unknown PGID: never send a negative-PID group signal. Try
-                ;; best-effort direct/descendant teardown, but retain refusal.
-                (doseq [^java.lang.ProcessHandle child (iterator-seq
-                                              (.iterator (.descendants (.toHandle process))))]
-                  (.destroyForcibly child))
-                (.destroyForcibly process)
-                (.waitFor process 2 TimeUnit/SECONDS)
-                (throw t)))
+          (let [leader
+                (try
+                  (verify-group-leader! process)
+                  (catch Throwable t
+                    ;; Unknown PGID: never send a negative-PID group signal. Try
+                    ;; best-effort direct/descendant teardown, but retain refusal.
+                    (doseq [^java.lang.ProcessHandle child (iterator-seq
+                                                  (.iterator (.descendants (.toHandle process))))]
+                      (.destroyForcibly child))
+                    (.destroyForcibly process)
+                    (.waitFor process 2 TimeUnit/SECONDS)
+                    (throw t)))]
             (when (seq (group-members! pgid))
-              (signal-group! "TERM" pgid))
+              (signal-owned-group! process leader "TERM"))
             (.waitFor process 1 TimeUnit/SECONDS)
             (when (seq (group-members! pgid))
-              (signal-group! "KILL" pgid))
+              (signal-owned-group! process leader "KILL"))
             (.waitFor process 2 TimeUnit/SECONDS)
             (loop [tries 0]
               (let [live (group-members! pgid)]
