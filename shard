@@ -3952,7 +3952,10 @@
                             (try (Long/parseLong index)
                                  (catch Exception _ (fail! "Invalid STACK-INDEX"))))]
           (register-shutdown-hook!
-            #(worker! run-dir workspace runtime idle-ms stack-index)
+            #(try (worker! run-dir workspace runtime idle-ms stack-index)
+                  (catch Throwable t
+                    (locking active-jvm-session
+                      (jvm-session/retry-failed-startups! t))))
             (fn []
               (mark-worker-interrupted!)
               ;; Wake an in-flight command before waiting for either lock.
@@ -3964,7 +3967,8 @@
                 (when-let [session @active-jvm-session]
                   (binding [*out* *err*]
                     (println "SHARD WORKER INTERRUPTED; aborting admitted JVM session"))
-                  (jvm-session/abort! session)))
+                  (jvm-session/abort! session))
+                (jvm-session/retry-failed-startups!))
               (interrupt-owned-job-process!)))))
 
       "report"

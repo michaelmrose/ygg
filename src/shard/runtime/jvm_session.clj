@@ -341,6 +341,64 @@
     (Files/deleteIfExists (.resolve dir "control.sock"))
     (Files/deleteIfExists dir)))
 
+(def ^:private failed-startups (atom {}))
+
+(defn- cleanup-startup! [{:keys [process admitted? pid-namespace-watch
+                                process-retirement] :as startup}]
+  (release-transport! startup)
+  (let [^SocketChannel channel (:channel startup)
+        ^ServerSocketChannel listener (:listener startup)]
+    (require-valid! (and (or (nil? channel) (not (.isOpen channel)))
+                         (or (nil? listener) (not (.isOpen listener))))
+                    :termination-unverified "Failed startup control transport remains open"))
+  (when-not @process-retirement
+    (cond
+      (nil? process) (reset! process-retirement :not-launched)
+      pid-namespace-watch
+      (do (terminate-pinned-subprocess! process pid-namespace-watch)
+          (reset! process-retirement :namespace-retired))
+      :else
+      (do (stop-child! process admitted?)
+          (reset! process-retirement (if admitted? :group-only :test-child-retired)))))
+  ;; Even successful group cleanup cannot establish retirement of an
+  ;; admitted launch for which namespace custody was never acquired.
+  (require-valid! (not= :group-only @process-retirement) :termination-unverified
+                  "Failed JVM startup has no pinned namespace; workspace retained")
+  (cleanup-socket! startup)
+  (require-valid! (not (Files/exists ^Path (:socket-dir startup) no-follow))
+                  :termination-unverified "Failed startup control directory remains"))
+
+(defn retry-failed-startups!
+  "Retry host-local startup cleanup without replacing or cancelling its pin.
+   An unresolved launch prevents another startup in this worker process.
+   The error-path arity always rethrows, preserving the original failure."
+  ([]
+   (locking failed-startups
+     (doseq [[id startup] @failed-startups]
+       (cleanup-startup! startup)
+       (swap! failed-startups dissoc id))))
+  ([original]
+   (try
+     (retry-failed-startups!)
+     (catch Throwable cleanup
+       (when-not (identical? cleanup original)
+         (.addSuppressed cleanup original))
+       (throw cleanup)))
+   (throw original)))
+
+(defn- cleanup-failed-start! [startup original]
+  (locking failed-startups
+    (let [id (get-in startup [:identity :session-id])
+          owned (assoc startup :process-retirement (atom nil))]
+      (swap! failed-startups assoc id owned)
+      (try
+        (cleanup-startup! owned)
+        (swap! failed-startups dissoc id)
+        (catch Throwable cleanup
+          (when-not (identical? cleanup original)
+            (.addSuppressed cleanup original))
+          (throw cleanup))))))
+
 (defn termination-evidence
   "Return a host-local verified termination record, or nil. Poisoning alone
   is not evidence of termination. Only admitted records can support future
@@ -636,6 +694,10 @@
   when termination evidence is missing. This function does not claim jobs."
   [{:keys [test-only? admission command cwd control-dir stdout-file stderr-file
            worker-id runtime-fingerprint startup-timeout-ms shutdown-timeout-ms]}]
+  ;; Worker admission and retry are serialized by the owner. A retained
+  ;; failed launch must not be replaced by another session.
+  (require-valid! (empty? @failed-startups) :termination-unverified
+                  "Unresolved JVM startup cleanup; refusing new session")
   (require-valid! (not= (true? test-only?) (some? admission)) :not-admitted
                   "Choose exactly one of explicit test-only or native admission")
   (require-valid! (and (vector? command) (seq command)
@@ -740,14 +802,10 @@
                                            @(:attested-host-pid session)
                                            (.pid ^Process @process))))))
         (catch Throwable t
-          (close-quietly! @channel)
-          (close-quietly! @listener)
-          (try
-            (stop-child! @process admitted?)
-            (Files/deleteIfExists (.resolve socket-dir "control.sock"))
-            (Files/deleteIfExists socket-dir)
-            (finally
-              (when @namespace-watch (pid-namespace/cancel! @namespace-watch))))
+          (cleanup-failed-start!
+            (assoc session-base :listener @listener :channel @channel
+                                :process @process :pid-namespace-watch @namespace-watch)
+            t)
           (throw t))))))
 
 (defn run!
