@@ -538,6 +538,7 @@
 ;; supervisor can refuse workspace cleanup while that session is alive.
 ;; An unrecorded crash is still an incomplete run and cannot be cleaned.
 (def ^:private active-job-process (atom nil))
+(def ^:private active-job-namespace (atom nil))
 (def ^:private worker-interrupted? (atom false))
 
 (defn- mark-worker-interrupted! []
@@ -563,15 +564,18 @@
   (locking active-job-process
     (require! (identical? p @active-job-process)
               "Subprocess teardown does not own this dispatch")
-    ;; A legacy wait may resume after the hook has stopped its child.
-    ;; Once interrupted, never re-enter numeric-only group signalling.
-    ((if @worker-interrupted?
-       jvm-session/terminate-owned-subprocess!
-       teardown!) p)))
+    ;; An admitted namespace must be terminated through its original pin,
+    ;; including when the shutdown hook wins the race with the wait loop.
+    (if-let [watcher @active-job-namespace]
+      (jvm-session/terminate-pinned-subprocess! p watcher)
+      ((if @worker-interrupted?
+         jvm-session/terminate-owned-subprocess!
+         teardown!) p))))
 
 (defn- clear-owned-job-process! [p terminated?]
   (locking active-job-process
     (when (and (identical? p @active-job-process) (terminated? p))
+      (reset! active-job-namespace nil)
       (reset! active-job-process nil))))
 
 (defn- interrupt-owned-job-process! []
@@ -579,8 +583,7 @@
     (when-let [^Process p @active-job-process]
       (binding [*out* *err*]
         (println "SHARD WORKER INTERRUPTED; terminating test session" (.pid p)))
-      ;; No numeric-only group signal after an ownership refusal.
-      (jvm-session/terminate-owned-subprocess! p))))
+      (teardown-owned-job-process! p jvm-session/terminate-owned-subprocess!))))
 
 ;; The worker-level JVM is externally supervised; shutdown must abort it
 ;; before the clone can be considered safe to clean.
@@ -997,6 +1000,7 @@
                   (require! (and (identical? p @active-job-process) (not @worker-interrupted?))
                             "Subprocess gate interrupted; claim retained")
                   (reset! watcher (jvm-session/pin-subprocess-namespace! p token))
+                  (reset! active-job-namespace @watcher)
                   (reset! released? true)
                   (pid-namespace/release! p @watcher))
                 (let [outcome (if decide!
@@ -1032,15 +1036,19 @@
                   (try
                     (locking active-job-process
                       (when (and (identical? p @active-job-process)
-                                 (or (.isAlive p) (live-in-group? (.pid p))))
-                        (teardown-owned-job-process! p teardown!)))
+                                 (or (and @watcher (not @verified?))
+                                     (.isAlive p) (live-in-group? (.pid p))))
+                        (teardown-owned-job-process! p teardown!)
+                        (when @watcher (verify!))))
                     (catch Throwable teardown
                       (when-not (identical? ex teardown)
                         (.addSuppressed teardown ex))
                       (throw teardown)))
                   (throw ex))
                 (finally
-                  (when (and @watcher (not @verified?))
+                  ;; Retain an unresolved admitted watcher for shutdown;
+                  ;; cancellation would discard the only pinned identity.
+                  (when (and @watcher (not @released?))
                     (pid-namespace/cancel! @watcher))
                   (clear-owned-job-process! p
                     (fn [^Process owned]

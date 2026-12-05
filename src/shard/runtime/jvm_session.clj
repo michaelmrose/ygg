@@ -350,6 +350,20 @@
     (let [record @state]
       (when (= :verified (:status record)) record))))
 
+(defn terminate-pinned-subprocess!
+  "Terminate the admitted namespace init through its retained watcher.
+   Require outer wrapper and group retirement too; never signal a reused
+   numeric group if this fails. Preserve the existing abort proof shape."
+  [^Process process watcher]
+  (pid-namespace/force-terminate! watcher)
+  (require-valid! (.waitFor process 3 TimeUnit/SECONDS) :termination-unverified
+                  "Subprocess wrapper did not retire after namespace termination")
+  (let [pid (.pid process)]
+    (require-valid! (empty? (group-members! pid)) :termination-unverified
+                    "Subprocess host group remains live after namespace termination")
+    {:status :verified :mode :forced :scope :subprocess-group
+     :pid pid :process-group pid :exit-code (.exitValue process)}))
+
 (defn pin-subprocess-namespace!
   "Find the blocked payload gate in the owned process group and pin its
    namespace init before allowing the original command to execute."

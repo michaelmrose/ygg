@@ -20,7 +20,9 @@
     (binding [*ns* n]
       (load-string (subs source 0 (- (count source) (count terminal)))))
     (into {} (for [sym '[execute! sandbox-command active-job-process
-                         launch-owned-job-process! clear-owned-job-process! live-in-group?]]
+                         launch-owned-job-process! clear-owned-job-process! live-in-group?
+                         active-job-namespace worker-interrupted? mark-worker-interrupted!
+                         interrupt-owned-job-process!]]
                [sym (or (ns-resolve n sym)
                         (throw (ex-info "Missing dispatch function" {:symbol sym})))]))))
 
@@ -28,23 +30,30 @@
 
 (defn- exercise!
   ([command timeout-ms setup! check!] (exercise! command timeout-ms setup! check! false))
-  ([command timeout-ms setup! check! native?]
+  ([command timeout-ms setup! check! native?] (exercise! command timeout-ms setup! check! native? nil))
+  ([command timeout-ms setup! check! native? mode]
   (let [{:syms [execute! sandbox-command active-job-process launch-owned-job-process!
-                clear-owned-job-process! live-in-group?]} @dispatch
+                clear-owned-job-process! live-in-group? active-job-namespace
+                worker-interrupted? mark-worker-interrupted! interrupt-owned-job-process!]} @dispatch
         root (.toFile (Files/createTempDirectory "shard-subprocess-"
                                                  (make-array FileAttribute 0)))
         run (io/file root "run") work (io/file root "work")
         claim (io/file run "claims" "job")
-        active (atom nil) child (atom nil) launch @launch-owned-job-process!]
+        active (atom nil) child (atom nil) launch @launch-owned-job-process!
+        namespace-owner (atom nil) interrupted (atom false) proof (atom nil)
+        publish (ns-resolve (:ns (meta execute!)) 'job-abort/publish-termination!)]
     (try
       (.mkdirs claim) (.mkdir work)
       (setup! claim)
       (with-redefs-fn
         (cond-> {sandbox-command (fn [_ argv _] (if native? (into ["unshare" "-Urpf"] argv) argv))
                  active-job-process active
+                 active-job-namespace namespace-owner
+                 worker-interrupted? interrupted
+                 publish (fn [_ _ value] (reset! proof value))
                  launch-owned-job-process! (fn [start!] (let [p (launch start!)] (reset! child p) p))}
           (not native?) (assoc #'custody/gate-command (fn [_ argv] argv)
-                               #'runtime/pin-subprocess-namespace! (fn [& _] :fixture)
+                               #'runtime/pin-subprocess-namespace! (fn [& _] nil)
                                #'custody/release! (fn [& _] nil)
                                #'custody/verify-terminated! (fn [& _] nil)
                                #'custody/cancel! (fn [& _] nil)))
@@ -52,10 +61,25 @@
           (let [outcome (try
                           (execute! run {:id "job" :gate :test :command command :timeout-ms timeout-ms}
                                     work (io/file root "job.log")
-                                    {"HOME" (str work) "TMPDIR" (str work)} nil nil)
+                                    {"HOME" (str work) "TMPDIR" (str work)} nil
+                                    (when mode
+                                      (fn [sample!]
+                                        (let [{:keys [elapsed-ns]} (sample!)]
+                                          (if (and (< elapsed-ns 5000000000)
+                                                   (not (.isFile (io/file work "escaped"))))
+                                            {:outcome :pending}
+                                            (case mode
+                                              :abort {:outcome :abort-accepted}
+                                              :interrupt (do (mark-worker-interrupted!)
+                                                             (interrupt-owned-job-process!)
+                                                             {:outcome :interrupted})))))))
                           (catch clojure.lang.ExceptionInfo ex ex))]
+            (when mode
+              (is (= (if (= mode :abort) :verified nil) (:status @proof)))
+              (is (nil? @namespace-owner)))
             (check! outcome @child active live-in-group? claim))))
       (finally
+        (when @namespace-owner (custody/cancel! @namespace-owner))
         (when-let [^Process p @child]
           ;; Test commands are bounded; clean up the actual directly owned
           ;; child, then wait for any fixture descendants to exit naturally.
@@ -132,3 +156,44 @@
       (finally
         (when (.isAlive p) (.destroyForcibly p))
         (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(def ^:private escaped-payload
+  (str "import os, pathlib, signal, time\n"
+       "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+       "if os.fork() == 0:\n"
+       "    os.setsid()\n"
+       "    pid = pathlib.Path('/proc/self/stat').read_text().split(' ',1)[0]\n"
+       "    pathlib.Path('escaped').write_text(pid)\n"
+       "    time.sleep(20)\n"
+       "    os._exit(0)\n"
+       "time.sleep(20)\n"))
+
+(defn- assert-escaped-dead! [claim]
+  (let [marker (io/file claim "../../../work/escaped")]
+    (is (.isFile marker) "The escaping descendant must actually have run")
+    (when (.isFile marker)
+      (let [pid (str/trim (slurp marker)) stat (.toPath (io/file "/proc" pid "stat"))]
+        (is (try (let [row (Files/readString stat)]
+                   (#{\Z \X} (nth row (+ 2 (.lastIndexOf row ")")))))
+                 (catch java.nio.file.NoSuchFileException _ true))
+            "The original namespace descendant must have terminated")))))
+
+(deftest hard-timeout-and-adaptive-abort-retire-pinned-namespace
+  (doseq [mode [nil :abort]]
+    (exercise! ["python3" "-c" escaped-payload] (if mode 8000 3000) (constantly nil)
+      (fn [result p active live? claim]
+        (is (= (if mode :aborted :timed-out) (:status result)) (pr-str result))
+        (is (nil? @active))
+        (is (not (.isAlive ^Process p)))
+        (is (not (live? (.pid ^Process p))))
+        (assert-escaped-dead! claim)) true mode)))
+
+(deftest interruption-uses-the-same-retained-namespace-watcher
+  (exercise! ["python3" "-c" escaped-payload] 8000 (constantly nil)
+    (fn [result p active live? claim]
+      (is (instance? clojure.lang.ExceptionInfo result))
+      (is (str/includes? (.getMessage ^Exception result) "interrupted"))
+      (is (nil? @active))
+      (is (not (.isAlive ^Process p)))
+      (is (not (live? (.pid ^Process p))))
+      (assert-escaped-dead! claim)) true :interrupt))

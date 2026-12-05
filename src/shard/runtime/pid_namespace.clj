@@ -7,7 +7,7 @@
            [java.util.concurrent TimeUnit]))
 
 (def ^:private watcher-script
-  (str "import os, select, sys\n"
+  (str "import os, select, signal, sys\n"
        "pid, ticks, pgid, inner = map(int, sys.argv[1:])\n"
        "def details(pid):\n"
        "    with open('/proc/%d/stat' % pid) as f: row = f.read().rsplit(')', 1)[1].split()\n"
@@ -38,7 +38,11 @@
        "        while True:\n"
        "            events = dict(poll.poll())\n"
        "            if events.get(init, 0) & select.POLLIN: sys.exit(0)\n"
-       "            if 0 in events: sys.exit(2)\n"
+       "            if 0 in events:\n"
+       "                if os.read(0, 1) != b'K': sys.exit(2)\n"
+       "                try: signal.pidfd_send_signal(init, signal.SIGKILL)\n"
+       "                except ProcessLookupError: pass\n"
+       "                poll.unregister(0)\n"
        "    finally: os.close(init)\n"
        "finally: os.close(target)\n"))
 
@@ -112,3 +116,22 @@
   (with-open [stream (.getOutputStream process)]
     (.write stream 1)
     (.flush stream)))
+
+(defn force-terminate!
+  "Request SIGKILL of the original pinned namespace init, never a numeric
+   PID. A request is not termination evidence: wait for the watcher."
+  [{:keys [^Process process cancelled?] :as watcher}]
+  (when-not (and process cancelled? (not @cancelled?) (:init-pid watcher))
+    (throw (ex-info "No admitted namespace watcher for forced termination"
+                    {:reason :namespace-termination-unverified})))
+  (locking watcher
+    (when (.isAlive process)
+      (try
+        (let [stream (.getOutputStream process)]
+          (.write stream 75)
+          (.flush stream))
+        (catch java.io.IOException _
+          ;; A natural exit can close the pipe before the request arrives.
+          ;; Only the retained watcher's verified exit can settle the race.
+          nil)))
+    (verify-terminated! watcher)))
