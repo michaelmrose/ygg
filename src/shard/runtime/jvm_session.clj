@@ -344,6 +344,8 @@
 
 (def ^:private failed-startups (atom {}))
 
+(declare terminate-pinned-subprocess!)
+
 (defn- cleanup-startup! [{:keys [process admitted? pid-namespace-watch
                                 process-retirement] :as startup}]
   (release-transport! startup)
