@@ -4,7 +4,9 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]])
+            [clojure.test :refer [deftest is]]
+            [shard.runtime.pid-namespace :as custody]
+            [shard.runtime.jvm-session :as runtime])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.util.concurrent TimeUnit]))
@@ -24,7 +26,9 @@
 
 (def ^:private dispatch (delay (dispatch-vars)))
 
-(defn- exercise! [command timeout-ms setup! check!]
+(defn- exercise!
+  ([command timeout-ms setup! check!] (exercise! command timeout-ms setup! check! false))
+  ([command timeout-ms setup! check! native?]
   (let [{:syms [execute! sandbox-command active-job-process launch-owned-job-process!
                 clear-owned-job-process! live-in-group?]} @dispatch
         root (.toFile (Files/createTempDirectory "shard-subprocess-"
@@ -36,9 +40,14 @@
       (.mkdirs claim) (.mkdir work)
       (setup! claim)
       (with-redefs-fn
-        {sandbox-command (fn [_ argv _] argv)
-         active-job-process active
-         launch-owned-job-process! (fn [start!] (let [p (launch start!)] (reset! child p) p))}
+        (cond-> {sandbox-command (fn [_ argv _] (if native? (into ["unshare" "-Urpf"] argv) argv))
+                 active-job-process active
+                 launch-owned-job-process! (fn [start!] (let [p (launch start!)] (reset! child p) p))}
+          (not native?) (assoc #'custody/gate-command (fn [_ argv] argv)
+                               #'runtime/pin-subprocess-namespace! (fn [& _] :fixture)
+                               #'custody/release! (fn [& _] nil)
+                               #'custody/verify-terminated! (fn [& _] nil)
+                               #'custody/cancel! (fn [& _] nil)))
         (fn []
           (let [outcome (try
                           (execute! run {:id "job" :gate :test :command command :timeout-ms timeout-ms}
@@ -58,7 +67,7 @@
               (recur (inc attempt))))
           (is (not (.isAlive p)))
           (is (not (live-in-group? (.pid p)))))
-        (doseq [f (reverse (file-seq root))] (.delete f))))))
+        (doseq [f (reverse (file-seq root))] (.delete f)))))))
 
 (deftest ordinary-dispatch-completion-and-timeout
   (doseq [[command deadline status exit]
@@ -94,3 +103,32 @@
       (is (live? (.pid ^Process p)) "Must not signal a numeric group after losing its wrapper")
       (is (identical? p @active))
       (is (.isFile (io/file claim "session.edn"))))))
+
+(deftest actual-dispatch-gates-fast-payloads-and-requires-init-retirement
+  (doseq [[command status code]
+          [[ ["true"] :passed 0]
+           [ ["sh" "-c" "exit 7"] :failed 7]
+           [ ["python3" "-c" "import os,time; p=os.fork(); (os.setsid(),time.sleep(20)) if p==0 else os._exit(0)"] :passed 0]]]
+    (exercise! command 5000 (constantly nil)
+      (fn [result p active live? claim]
+        (is (= status (:status result)) (pr-str result))
+        (is (= code (:exit-code result)))
+        (is (nil? @active))
+        (is (not (.isAlive ^Process p)))
+        (is (not (live? (.pid ^Process p))))) true)))
+
+(deftest namespace-refusal-never-releases-payload
+  (let [root (.toFile (Files/createTempDirectory "gate-refusal-" (make-array FileAttribute 0)))
+        marker (io/file root "executed")
+        token (str (java.util.UUID/randomUUID))
+        p (.start (ProcessBuilder. (into ["setsid"] (custody/gate-command token ["touch" (str marker)]))))]
+    (try
+      (is (thrown? clojure.lang.ExceptionInfo (runtime/pin-subprocess-namespace! p token)))
+      (is (not (.exists marker)))
+      (.close (.getOutputStream p))
+      (is (.waitFor p 5 TimeUnit/SECONDS))
+      (is (= 125 (.exitValue p)))
+      (is (not (.exists marker)))
+      (finally
+        (when (.isAlive p) (.destroyForcibly p))
+        (doseq [f (reverse (file-seq root))] (.delete f))))))

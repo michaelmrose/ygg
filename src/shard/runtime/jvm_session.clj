@@ -350,6 +350,25 @@
     (let [record @state]
       (when (= :verified (:status record)) record))))
 
+(defn pin-subprocess-namespace!
+  "Find the blocked payload gate in the owned process group and pin its
+   namespace init before allowing the original command to execute."
+  [^Process process token]
+  (let [leader (verify-group-leader! process)]
+    (loop [attempt 0]
+      (require-valid! (= leader (live-group-leader process)) :pid
+                      "Subprocess wrapper identity changed before gate admission")
+      (let [matches (filterv #(pid-namespace/gate-member? % token)
+                             (group-members! (:pgid leader)))]
+        (cond
+          (= 1 (count matches))
+          (let [{:keys [pid pgid start-ticks ns-pids]} (first matches)]
+            (pid-namespace/watch! {:pid pid :pgid pgid :start-ticks start-ticks
+                                   :namespace-pid (peek ns-pids)}))
+          (or (> (count matches) 1) (>= attempt 300))
+          (refuse! :pid "Cannot uniquely identify subprocess namespace gate")
+          :else (do (Thread/sleep 10) (recur (inc attempt))))))))
+
 (defn- pin-namespace! [session namespace-pid]
   (let [host-pid @(:attested-host-pid session)
         details (proc-details host-pid)]

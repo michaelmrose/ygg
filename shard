@@ -25,6 +25,7 @@
          '[clojure.set :as set]
          '[clojure.string :as str]
          '[shard.runtime.jvm-session :as jvm-session]
+         '[shard.runtime.pid-namespace :as pid-namespace]
          '[shard.timeout-policy :as timeout-policy]
          '[shard.prompt-broker :as prompt-broker]
          '[shard.job-abort :as job-abort]
@@ -962,8 +963,9 @@
   ;; Run every test in a distinct Linux process session. Record its PGID in
   ;; the run basket; neither a successful exit nor a supervisor signal proves
   ;; that detached descendants have stopped.
-  (let [argv (into ["setsid" "--wait" "--"]
-                   (sandbox-command workspace (:command job) worker-env))
+  (let [token (str (java.util.UUID/randomUUID))
+        argv (into ["setsid" "--wait" "--"]
+                   (sandbox-command workspace (pid-namespace/gate-command token (:command job)) worker-env))
         builder (ProcessBuilder. ^java.util.List argv)
         env (.environment builder)
         start (System/nanoTime)
@@ -981,11 +983,22 @@
     (.put env "SHARD_WORKSPACE" (.getCanonicalPath workspace))
     (try
       (let [p (launch-owned-job-process! #(.start builder))
-            teardown! jvm-session/terminate-owned-subprocess!]
+            teardown! jvm-session/terminate-owned-subprocess!
+            watcher (atom nil)
+            released? (atom false)
+            verified? (atom false)
+            verify! (fn [] (pid-namespace/verify-terminated! @watcher)
+                      (reset! verified? true))]
         (vreset! launched? true)
         (let [result
               (try
                 (record-session! run (:id job) p)
+                (locking active-job-process
+                  (require! (and (identical? p @active-job-process) (not @worker-interrupted?))
+                            "Subprocess gate interrupted; claim retained")
+                  (reset! watcher (jvm-session/pin-subprocess-namespace! p token))
+                  (reset! released? true)
+                  (pid-namespace/release! p @watcher))
                 (let [outcome (if decide!
                                 (await-adaptive-process! p (:timeout-ms job) observe! decide!)
                                 (if (await-job-process! p (:timeout-ms job) observe!)
@@ -994,12 +1007,14 @@
                     (let [exit (.exitValue p)]
                       (when (live-in-group? (.pid p))
                         (teardown-owned-job-process! p teardown!))
+                      (verify!)
                       {:status (if (zero? exit) :passed :failed)
                        :exit-code exit
                        :duration-ms (long (/ (- (System/nanoTime) start) 1000000))})
                     (if (= :abort-accepted outcome)
                       (let [proof (teardown-owned-job-process! p jvm-session/terminate-owned-subprocess!)
                             elapsed (long (/ (- (System/nanoTime) start) 1000000))]
+                        (verify!)
                         (require! (not @worker-interrupted?)
                                   "Worker interrupted during subprocess abort; claim retained")
                         (job-abort/publish-termination!
@@ -1007,6 +1022,7 @@
                         {:status :aborted :exit-code nil :duration-ms elapsed})
                       (do
                         (teardown-owned-job-process! p teardown!)
+                        (verify!)
                         {:status :timed-out :exit-code nil
                          :duration-ms (long (/ (- (System/nanoTime) start) 1000000))}))))
                 (catch Exception ex
@@ -1024,9 +1040,12 @@
                       (throw teardown)))
                   (throw ex))
                 (finally
+                  (when (and @watcher (not @verified?))
+                    (pid-namespace/cancel! @watcher))
                   (clear-owned-job-process! p
                     (fn [^Process owned]
-                      (and (not (.isAlive owned))
+                      (and (or (not @released?) @verified?)
+                           (not (.isAlive owned))
                            (not (live-in-group? (.pid owned))))))))]
           (require! (not (identical? p @active-job-process))
                     "Subprocess ownership remains unresolved; claim retained")

@@ -1,7 +1,8 @@
 (ns shard.runtime.pid-namespace
   "Pin the init process of an admitted child PID namespace until retirement.
    This covers namespace descendants, not arbitrary host processes."
-  (:require [clojure.java.io :as io])
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str])
   (:import [java.lang ProcessBuilder$Redirect]
            [java.util.concurrent TimeUnit]))
 
@@ -86,3 +87,28 @@
                     {:reason :namespace-termination-unverified})))
   (when reader (.close reader))
   (select-keys watcher [:init-pid :init-start-ticks :namespace]))
+
+(def ^:private gate-script
+  ;; The host owns the only write end. EOF or a wrong byte never runs payload.
+  (str "import os, sys\n"
+       "if os.read(0, 1) != b'\\x01': sys.exit(125)\n"
+       "os.execvp(sys.argv[2], sys.argv[2:])\n"))
+
+(defn gate-command [token command]
+  (into ["python3" "-I" "-c" gate-script token] command))
+
+(defn gate-member? [{:keys [pid ns-pids base]} token]
+  (and (> (count ns-pids) 1)
+       (try
+         (= (gate-command token [])
+            (vec (take 5 (str/split (java.nio.file.Files/readString
+                                                (.resolve ^java.nio.file.Path base "cmdline")) #"\u0000"))))
+         (catch java.nio.file.NoSuchFileException _ false))))
+
+(defn release! [^Process process watcher]
+  (when-not (and (.isAlive process) watcher (not @(:cancelled? watcher))
+                 (.isAlive ^Process (:process watcher)))
+    (throw (ex-info "Subprocess namespace gate is not admitted" {})))
+  (with-open [stream (.getOutputStream process)]
+    (.write stream 1)
+    (.flush stream)))
