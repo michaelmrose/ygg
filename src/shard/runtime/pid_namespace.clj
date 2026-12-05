@@ -133,7 +133,7 @@
   (locking watcher
     (when-let [binding (:custody watcher)]
       (when @binding (throw (ex-info "Namespace gate already registered" {})))
-      (reset! binding (custody/register! watcher)))
+      (reset! binding (custody/register! watcher (.pid process))))
     (with-open [stream (.getOutputStream process)]
       (.write stream 1)
       (.flush stream))))

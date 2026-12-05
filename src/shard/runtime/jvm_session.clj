@@ -20,7 +20,8 @@
   (:require [clojure.string :as str]
             [shard.protocol :as protocol]
             [shard.runtime.admission :as admission]
-            [shard.runtime.pid-namespace :as pid-namespace])
+            [shard.runtime.pid-namespace :as pid-namespace]
+            [shard.runtime.namespace-custody :as namespace-custody])
   (:import [java.io File InputStream OutputStream]
            [java.nio.charset StandardCharsets]
            [java.net StandardProtocolFamily UnixDomainSocketAddress]
@@ -697,7 +698,7 @@
   The caller must stop!/abort! every returned session and retain workspaces
   when termination evidence is missing. This function does not claim jobs."
   [{:keys [test-only? admission command cwd control-dir stdout-file stderr-file
-           worker-id runtime-fingerprint startup-timeout-ms shutdown-timeout-ms]}]
+           worker-id runtime-fingerprint startup-timeout-ms shutdown-timeout-ms custody-context]}]
   ;; Worker admission and retry are serialized by the owner. A retained
   ;; failed launch must not be replaced by another session.
   (require-valid! (empty? @failed-startups) :termination-unverified
@@ -778,7 +779,8 @@
           ;; The JVM must not execute until its sandbox init is pinned.
           (when admitted?
             (reset! namespace-watch (pin-subprocess-namespace! @process (:session-id identity)))
-            (pid-namespace/release! @process @namespace-watch))
+            (binding [namespace-custody/*execution* (assoc custody-context :session identity)]
+              (pid-namespace/release! @process @namespace-watch)))
           (reset! channel (accept-before! server @process startup-ms))
           (let [session (assoc session-base
                                :listener server :process @process :channel @channel

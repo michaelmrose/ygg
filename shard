@@ -1191,9 +1191,11 @@
                    :subprocess
                    (do (require! (nil? session)
                                  "Subprocess job cannot use persistent JVM session")
-                       (execute! run job workspace logfile worker-env
-                                 (soft-crossing-observer run manifest job worker-id start)
-                                 (job-abort-observer run manifest job worker-id start)))
+                       (binding [namespace-custody/*execution*
+                                 (namespace-custody/subprocess-execution run manifest job worker-id start)]
+                         (execute! run job workspace logfile worker-env
+                                   (soft-crossing-observer run manifest job worker-id start)
+                                   (job-abort-observer run manifest job worker-id start))))
                    :persistent-jvm
                    (do (require! (some? session)
                                  "Persistent JVM session not admitted; no subprocess fallback"
@@ -1412,6 +1414,9 @@
         :stderr-file (str (io/file run "logs" (str prefix ".stderr.log")))
         :worker-id worker-id
         :runtime-fingerprint fingerprint
+        :custody-context {:kind :persistent-jvm :run-directory (.getCanonicalPath (io/file run))
+                          :runtime runtime :inventory-sha256 (:inventory-sha256 manifest)
+                          :worker-id worker-id}
         :admission {:workspace (.getAbsolutePath ^java.io.File workspace)
                     :run-dir (.getAbsolutePath ^java.io.File run)
                     :control-dir control-dir
@@ -3549,7 +3554,8 @@
                                        "runtime" runtime "phase" phase exit))
                           _ (flush)
                           _ (require-normal-worker-exits! outcomes)
-                          _ (doseq [worker finished] (namespace-custody/verify-phase! worker))
+                          _ (doseq [worker finished] (namespace-custody/verify-phase! (assoc worker :inventory-sha256 (:inventory-sha256 manifest)
+                                                                            :execution-kind (runtime-execution manifest (:runtime worker)))))
                           _ (require! (not @interrupted?)
                                       "Shard run interrupted; clones retained")
                           ;; Read immutable receipts after each observed exit.
@@ -3617,7 +3623,8 @@
         (binding [*out* *err*]
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
         (locking started (terminate-workers! @started))
-        (try (doseq [worker @started] (namespace-custody/verify-phase! worker))
+        (try (doseq [worker @started] (namespace-custody/verify-phase! (assoc worker :inventory-sha256 (:inventory-sha256 manifest)
+                                                                            :execution-kind (runtime-execution manifest (:runtime worker)))))
              (assert-no-running-sessions! run manifest)
              (catch Exception ex
                (binding [*out* *err*]
