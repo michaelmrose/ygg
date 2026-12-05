@@ -42,7 +42,6 @@
   (let [root (.toFile (Files/createTempDirectory "shard-pidns-" (make-array FileAttribute 0)))
         p (.start (ProcessBuilder. ["setsid" "unshare" "-Urpf" "python3" "-c" fixture-script (str root)]))
         watcher (atom nil)
-        pin! (ns-resolve 'shard.runtime.jvm-session 'pin-namespace!)
         verify! (ns-resolve 'shard.runtime.jvm-session 'verify-process-termination!)]
     (try
       (let [target (read-ready root "target") escaped (read-ready root "escaped") init (read-ready root "init")
@@ -52,7 +51,7 @@
         (is (not= (:pgid target) (:pgid escaped)))
         (is (live? (:pid escaped)))
         (is (thrown? clojure.lang.ExceptionInfo (custody/watch! (update target :start-ticks inc))))
-        (reset! watcher (pin! session (:namespace-pid target)))
+        (reset! watcher (custody/watch! target))
         (is (= (:pid init) (:init-pid @watcher)))
         (is (= (str (:start-ticks init)) (:init-start-ticks @watcher)))
         (is (thrown? clojure.lang.ExceptionInfo (custody/verify-terminated! @watcher)))
@@ -82,7 +81,6 @@
         channel (java.nio.channels.SocketChannel/open)
         listener (java.nio.channels.ServerSocketChannel/open)
         control (Files/createDirectory (.toPath (io/file root "control")) (make-array FileAttribute 0))
-        pin! (ns-resolve 'shard.runtime.jvm-session 'pin-namespace!)
         poison! (ns-resolve 'shard.runtime.jvm-session 'poison!)
         evidence (ns-resolve 'shard.runtime.jvm-session 'termination-evidence)
         stop-child (ns-resolve 'shard.runtime.jvm-session 'stop-child!)
@@ -97,7 +95,7 @@
                      :process-termination (atom nil)
                      :channel channel :listener listener :socket-dir control}]
         (is (live? (:pid escaped)))
-        (reset! watcher (pin! session (:namespace-pid target)))
+        (reset! watcher (custody/watch! target))
         (let [session (assoc session :pid-namespace-watch @watcher)]
           (with-redefs-fn {stop-child (fn [& _] (throw (ex-info "Legacy teardown forbidden" {})))}
             (fn []
@@ -143,7 +141,6 @@
         control (Files/createDirectory (.toPath (io/file root "control")) (make-array FileAttribute 0))
         obstacle (.toFile (.resolve control "obstacle"))
         runtime 'shard.runtime.jvm-session
-        pin! (ns-resolve runtime 'pin-namespace!)
         failed-start! (ns-resolve runtime 'cleanup-failed-start!)
         retry! (ns-resolve runtime 'retry-failed-startups!)
         registry-var (ns-resolve runtime 'failed-startups)
@@ -158,7 +155,7 @@
                   :attested-host-pid (atom (:pid target))
                   :identity {:session-id "failed-start"}
                   :channel channel :listener listener :socket-dir control}]
-        (reset! watcher (pin! base (:namespace-pid target)))
+        (reset! watcher (custody/watch! target))
         (let [startup (assoc base :pid-namespace-watch @watcher)]
           (with-redefs-fn {registry-var retained
                            legacy-var (fn [& _] (throw (ex-info "Legacy teardown forbidden" {})))}
@@ -235,29 +232,45 @@
         retained (atom {})
         watcher (atom nil)
         process (atom nil)
+        release-var (ns-resolve 'shard.runtime.pid-namespace 'release!)
+        release @release-var
+        released-pin (atom nil)
+        verify-pin (ns-resolve runtime 'verify-pinned-jvm!)
         original (ex-info "Injected post-pin startup refusal" {})
         cleanup (ex-info "Injected first cleanup refusal" {})
-        argv ["setsid" "unshare" "-Urpf" "python3" "-c" fixture-script (str root)]
-        options {:command ["fixture"] :cwd root :control-dir control
+        prefix ["setsid" "unshare" "-Urpf"]
+        options {:command ["python3" "-c" fixture-script (str root)] :cwd root :control-dir control
                  :stdout-file (io/file root "stdout") :stderr-file (io/file root "stderr")
                  :worker-id "startup-fixture" :runtime-fingerprint (apply str (repeat 64 "a"))
                  :admission {:workspace root :control-dir control}}]
     (try
       (with-redefs-fn
         {registry-var retained
-         (ns-resolve 'shard.runtime.admission 'plan!) (fn [_] {:argv argv :env {}})
+         (ns-resolve 'shard.runtime.admission 'plan!) (fn [options] {:argv (into prefix (:command options)) :env {}})
          (ns-resolve 'shard.runtime.admission 'probe!) (constantly true)
+         release-var (fn [p pin]
+                       (is (not (.exists (io/file root "target"))))
+                       (is (.isAlive ^Process (:process pin)))
+                       (reset! released-pin pin)
+                       (release p pin))
          (ns-resolve runtime 'accept-before!) (fn [_ p _]
                                                 (reset! process p)
                                                 (java.nio.channels.SocketChannel/open))
          (ns-resolve runtime 'bounded-exchange!) (fn [& _]
                                                    {:pid (:namespace-pid (read-ready root "target"))})
          (ns-resolve runtime 'verify-reply!) (fn [session & _]
-                                              (reset! (:attested-host-pid session) (:pid (read-ready root "target"))))
+                                              (let [target (read-ready root "target")]
+                                                (reset! (:attested-host-pid session) (:pid target))
+                                                (is (thrown? clojure.lang.ExceptionInfo
+                                                             (verify-pin session (:namespace-pid target)
+                                                                         (assoc @released-pin :namespace "pid:[0]"))))
+                                                (is (thrown? clojure.lang.ExceptionInfo
+                                                             (verify-pin session (:namespace-pid target) nil)))))
          (ns-resolve runtime 'dump-target) (fn [& _] (throw original))}
         (fn []
           (let [error (with-redefs-fn {force-var (fn [p pin]
                                                     (is (identical? @process p))
+                                                    (is (identical? @released-pin pin))
                                                     (reset! watcher pin)
                                                     (throw cleanup))}
                         #(try (start! options) nil (catch Throwable t t)))]
@@ -277,4 +290,37 @@
         (spit (io/file root "stop") "stop")
         (when-let [^Process p @process]
           (when-not (.waitFor p 5 TimeUnit/SECONDS) (.destroyForcibly p)))
+        (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest startup-without-isolated-gate-never-executes-jvm
+  (let [root (.toFile (Files/createTempDirectory "shard-jvm-gate-refusal-" (make-array FileAttribute 0)))
+        control (.toFile (Files/createDirectory (.toPath (io/file root "control")) (make-array FileAttribute 0)))
+        marker (io/file root "executed")
+        runtime 'shard.runtime.jvm-session
+        start! (ns-resolve runtime 'start!)
+        retained (atom {})
+        options {:command ["touch" (str marker)] :cwd root :control-dir control
+                 :stdout-file (io/file root "stdout") :stderr-file (io/file root "stderr")
+                 :worker-id "gate-refusal" :runtime-fingerprint (apply str (repeat 64 "a"))
+                 :admission {:workspace root :control-dir control}}]
+    (try
+      (with-redefs-fn
+        {(ns-resolve runtime 'failed-startups) retained
+         (ns-resolve 'shard.runtime.admission 'plan!) (fn [options] {:argv (into ["setsid"] (:command options)) :env {}})
+         (ns-resolve 'shard.runtime.admission 'probe!) (constantly true)
+         #'custody/release! (fn [& _] (is false "Unadmitted payload must not be released"))
+         (ns-resolve runtime 'accept-before!) (fn [& _] (is false "Unadmitted JVM must not reach handshake"))}
+        (fn []
+          (is (thrown? clojure.lang.ExceptionInfo (start! options)))
+          (is (not (.exists marker)))
+          (is (= 1 (count @retained)))
+          (let [startup (first (vals @retained))]
+            (is (nil? (:pid-namespace-watch startup)))
+            (is (= :group-only @(:process-retirement startup)))
+            (is (not (.isAlive ^Process (:process startup)))))
+          (is (not (.exists marker)))))
+      (finally
+        (doseq [{:keys [^Process process]} (vals @retained)]
+          (when (.isAlive process) (.destroyForcibly process))
+          (.waitFor process 5 TimeUnit/SECONDS))
         (doseq [f (reverse (file-seq root))] (.delete f))))))

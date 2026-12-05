@@ -441,15 +441,19 @@
           (refuse! :pid "Cannot uniquely identify subprocess namespace gate")
           :else (do (Thread/sleep 10) (recur (inc attempt))))))))
 
-(defn- pin-namespace! [session namespace-pid]
+(defn- verify-pinned-jvm! [session namespace-pid watcher]
   (let [host-pid @(:attested-host-pid session)
-        details (proc-details host-pid)]
-    (require-valid! (and details (= (:process-group session) (:pgid details))
+        details (when host-pid (proc-details host-pid))]
+    (require-valid! (and watcher (:init-pid watcher) (:cancelled? watcher)
+                         (not @(:cancelled? watcher))
+                         (.isAlive ^Process (:process watcher))
+                         details (= (:process-group session) (:pgid details))
                          (= namespace-pid (peek (:ns-pids details)))
-                         (> (count (:ns-pids details)) 1))
-                    :pid "Attested JVM identity changed before namespace pin")
-    (pid-namespace/watch! {:pid host-pid :start-ticks (:start-ticks details)
-                           :pgid (:pgid details) :namespace-pid namespace-pid})))
+                         (> (count (:ns-pids details)) 1)
+                         (= (:namespace watcher)
+                            (str (Files/readSymbolicLink
+                                  (.resolve ^Path (:base details) "ns/pid")))))
+                    :pid "Attested JVM is not in the originally pinned PID namespace")))
 
 (defn- verify-process-termination! [session]
   (let [^Process process (:process session)]
@@ -735,7 +739,8 @@
     ;; launch plan and live process/PID must also be attested before :active.
     ;; This runs BEFORE socket creation or process startup.
     (let [launch (when admitted?
-                   (let [options (assoc admission :command command)
+                   (let [options (assoc admission :command
+                                        (pid-namespace/gate-command (:session-id identity) command))
                          checked-before (admission/plan! options)
                          _ (admission/probe! options)
                          checked-after (admission/plan! options)]
@@ -770,7 +775,10 @@
             (.put env "SHARD_WORKER_ID" worker-id)
             (.put env "SHARD_RUNTIME_FINGERPRINT" runtime-fingerprint)
             (reset! process (.start builder)))
-          (when admitted? (verify-group-leader! @process))
+          ;; The JVM must not execute until its sandbox init is pinned.
+          (when admitted?
+            (reset! namespace-watch (pin-subprocess-namespace! @process (:session-id identity)))
+            (pid-namespace/release! @process @namespace-watch))
           (reset! channel (accept-before! server @process startup-ms))
           (let [session (assoc session-base
                                :listener server :process @process :channel @channel
@@ -788,10 +796,10 @@
                                 :type :hello :seq 0} identity)
                 ready (bounded-exchange! session request startup-ms)]
             (verify-reply! session request ready #{:ready})
-            ;; Admission requires the actual namespace init to be pinned
-            ;; before the first claim. A probe or a numeric PGID is not enough.
+            ;; The handshake must attest the SAME namespace, never replace
+            ;; the pre-execution pin with a later observation.
             (when admitted?
-              (reset! namespace-watch (pin-namespace! session (:pid ready))))
+              (verify-pinned-jvm! session (:pid ready) @namespace-watch))
             (reset! (:phase session) :active)
             (assoc session :pid-namespace-watch @namespace-watch
                            :pid (:pid ready)
