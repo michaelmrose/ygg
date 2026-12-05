@@ -74,3 +74,62 @@
         (spit (io/file root "stop") "stop")
         (when-not (.waitFor p 5 TimeUnit/SECONDS) (.destroyForcibly p))
         (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest admitted-jvm-forced-retirement-uses-original-namespace-pin
+  (let [root (.toFile (Files/createTempDirectory "shard-jvm-retirement-" (make-array FileAttribute 0)))
+        p (.start (ProcessBuilder. ["setsid" "unshare" "-Urpf" "python3" "-c" fixture-script (str root)]))
+        watcher (atom nil)
+        channel (java.nio.channels.SocketChannel/open)
+        listener (java.nio.channels.ServerSocketChannel/open)
+        control (Files/createDirectory (.toPath (io/file root "control")) (make-array FileAttribute 0))
+        pin! (ns-resolve 'shard.runtime.jvm-session 'pin-namespace!)
+        poison! (ns-resolve 'shard.runtime.jvm-session 'poison!)
+        evidence (ns-resolve 'shard.runtime.jvm-session 'termination-evidence)
+        stop-child (ns-resolve 'shard.runtime.jvm-session 'stop-child!)
+        cleanup (ns-resolve 'shard.runtime.jvm-session 'cleanup-socket!)
+        attempts (atom 0)]
+    (try
+      (let [target (read-ready root "target") escaped (read-ready root "escaped")
+            session {:process p :process-group (.pid p) :admitted? true
+                     :attested-host-pid (atom (:pid target))
+                     :identity {:session-id "forced-jvm" :worker-id "fixture"}
+                     :phase (atom :active) :termination (atom {:status :pending})
+                     :process-termination (atom nil)
+                     :channel channel :listener listener :socket-dir control}]
+        (is (live? (:pid escaped)))
+        (reset! watcher (pin! session (:namespace-pid target)))
+        (let [session (assoc session :pid-namespace-watch @watcher)]
+          (with-redefs-fn {stop-child (fn [& _] (throw (ex-info "Legacy teardown forbidden" {})))}
+            (fn []
+              (is (thrown? clojure.lang.ExceptionInfo (poison! (dissoc session :pid-namespace-watch))))
+              (is (nil? (evidence session)))
+              (is (nil? @(:process-termination session)))
+              (is (.isAlive p))
+              (is (live? (:pid escaped)))
+              (with-redefs-fn {cleanup (fn [_] (swap! attempts inc) (throw (ex-info "Fixture socket cleanup failure" {})))}
+                #(is (thrown? clojure.lang.ExceptionInfo (poison! session))))
+              (is (= 1 @attempts))
+              (is (= :poisoned @(:phase session)))
+              (is (nil? (evidence session)))
+              (is (= :admitted-process-group (:scope @(:process-termination session))))
+              (is (not (.isAlive p)))
+              (is (not (live? (:pid target))))
+              (is (not (live? (:pid escaped))))
+              (is (not (.isOpen channel)))
+              (is (not (.isOpen listener)))
+              (let [force (ns-resolve 'shard.runtime.pid-namespace 'force-terminate!)]
+                (with-redefs-fn {force (fn [_] (throw (ex-info "Must not repeat verified teardown" {})))}
+                  (fn []
+                    (let [proof (poison! session)]
+                      (is (= :verified (:status proof)))
+                      (is (= :admitted-process-group (:scope proof)))
+                      (is (= :forced (:mode proof)))
+                      (is (= "forced-jvm" (:session-id proof)))
+                      (is (= proof (evidence session) (poison! session)))
+                      (is (not (Files/exists control (make-array java.nio.file.LinkOption 0))))))))))))
+      (finally
+        (when @watcher (custody/cancel! @watcher))
+        (.close channel) (.close listener)
+        (spit (io/file root "stop") "stop")
+        (when-not (.waitFor p 5 TimeUnit/SECONDS) (.destroyForcibly p))
+        (doseq [f (reverse (file-seq root))] (.delete f))))))

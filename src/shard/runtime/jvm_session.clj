@@ -419,7 +419,9 @@
         (release-transport! session)
         (when-not @(:process-termination session)
           (when (= :forced mode)
-            (stop-child! (:process session) (:admitted? session)))
+            (if (:admitted? session)
+              (terminate-pinned-subprocess! (:process session) (:pid-namespace-watch session))
+              (stop-child! (:process session) false)))
           (reset! (:process-termination session)
                   (verify-process-termination! session)))
         ;; Babashka's SCI exposes these concrete socket channel classes,
