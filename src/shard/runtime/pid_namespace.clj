@@ -1,0 +1,88 @@
+(ns shard.runtime.pid-namespace
+  "Pin the init process of an admitted child PID namespace until retirement.
+   This covers namespace descendants, not arbitrary host processes."
+  (:require [clojure.java.io :as io])
+  (:import [java.lang ProcessBuilder$Redirect]
+           [java.util.concurrent TimeUnit]))
+
+(def ^:private watcher-script
+  (str "import os, select, sys\n"
+       "pid, ticks, pgid, inner = map(int, sys.argv[1:])\n"
+       "def details(pid):\n"
+       "    with open('/proc/%d/stat' % pid) as f: row = f.read().rsplit(')', 1)[1].split()\n"
+       "    with open('/proc/%d/status' % pid) as f:\n"
+       "        ids = next(x for x in f if x.startswith('NSpid:')).split()[1:]\n"
+       "    return (int(row[1]), int(row[2]), int(row[19]), tuple(map(int, ids)), os.readlink('/proc/%d/ns/pid' % pid))\n"
+       "def alive(fd):\n"
+       "    p = select.poll(); p.register(fd, select.POLLIN)\n"
+       "    return not p.poll(0)\n"
+       "target = os.pidfd_open(pid)\n"
+       "try:\n"
+       "    original = details(pid)\n"
+       "    ns = original[4]\n"
+       "    assert original[1:3] == (pgid, ticks) and original[3][0] == pid and original[3][-1] == inner\n"
+       "    assert len(original[3]) > 1 and ns != os.readlink('/proc/self/ns/pid')\n"
+       "    current, row = pid, original\n"
+       "    for _ in range(256):\n"
+       "        if row[3][-1] == 1: break\n"
+       "        current = row[0]; assert current > 0\n"
+       "        row = details(current); assert row[4] == ns and row[3][0] == current\n"
+       "    else: raise RuntimeError('No namespace init ancestor')\n"
+       "    init = os.pidfd_open(current)\n"
+       "    try:\n"
+       "        assert alive(init) and details(current) == row\n"
+       "        assert alive(target) and details(pid) == original\n"
+       "        print('READY %d %d %s' % (current, row[2], ns), flush=True)\n"
+       "        poll = select.poll(); poll.register(init, select.POLLIN); poll.register(0, select.POLLHUP | select.POLLIN)\n"
+       "        while True:\n"
+       "            events = dict(poll.poll())\n"
+       "            if events.get(init, 0) & select.POLLIN: sys.exit(0)\n"
+       "            if 0 in events: sys.exit(2)\n"
+       "    finally: os.close(init)\n"
+       "finally: os.close(target)\n"))
+
+(defn cancel! [{:keys [^Process process cancelled? reader]}]
+  (when cancelled? (reset! cancelled? true))
+  (when process
+    (.close (.getOutputStream process))
+    (when-not (.waitFor process 1 TimeUnit/SECONDS)
+      (.destroyForcibly process)
+      (.waitFor process 1 TimeUnit/SECONDS)))
+  (when reader (.close reader)))
+
+(defn watch!
+  "Start a host helper holding a pidfd to the namespace init of the already
+   attested JVM. No numeric signalling or host-namespace fallback."
+  [{:keys [pid start-ticks pgid namespace-pid]}]
+  (let [builder (doto (ProcessBuilder. ^java.util.List
+                       ["python3" "-I" "-c" watcher-script (str pid)
+                        (str start-ticks) (str pgid) (str namespace-pid)])
+                  (.redirectError ProcessBuilder$Redirect/INHERIT))
+        process (.start builder)
+        watcher {:process process :cancelled? (atom false)}]
+    (try
+      (let [reader (io/reader (.getInputStream process))
+            ready (future (.readLine reader))
+            line (deref ready 3000 nil)
+            [_ init ticks ns-id] (when (string? line)
+                                   (re-matches #"READY ([1-9][0-9]*) ([0-9]+) (pid:\[[0-9]+\])" line))]
+        (when-not (and init (.isAlive process))
+          (throw (ex-info "Cannot pin admitted PID namespace init" {:pid pid})))
+        (assoc watcher :reader reader :init-pid (Long/parseLong init)
+                       :init-start-ticks ticks :namespace ns-id))
+      (catch Throwable t
+        (cancel! watcher)
+        (throw t)))))
+
+(defn verify-terminated!
+  "Only exit zero from the original watcher establishes init retirement.
+   Cancellation and missing observation cannot establish termination."
+  [{:keys [^Process process cancelled? reader] :as watcher}]
+  (when-not (and process cancelled? (not @cancelled?) (:init-pid watcher)
+                 (.waitFor process 2 TimeUnit/SECONDS)
+                 (zero? (.exitValue process))
+                 (not @cancelled?))
+    (throw (ex-info "Admitted PID namespace init retirement unverified"
+                    {:reason :namespace-termination-unverified})))
+  (when reader (.close reader))
+  (select-keys watcher [:init-pid :init-start-ticks :namespace]))

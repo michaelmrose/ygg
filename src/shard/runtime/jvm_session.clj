@@ -19,7 +19,8 @@
   (:refer-clojure :exclude [run!])
   (:require [clojure.string :as str]
             [shard.protocol :as protocol]
-            [shard.runtime.admission :as admission])
+            [shard.runtime.admission :as admission]
+            [shard.runtime.pid-namespace :as pid-namespace])
   (:import [java.io File InputStream OutputStream]
            [java.nio.charset StandardCharsets]
            [java.net StandardProtocolFamily UnixDomainSocketAddress]
@@ -349,6 +350,16 @@
     (let [record @state]
       (when (= :verified (:status record)) record))))
 
+(defn- pin-namespace! [session namespace-pid]
+  (let [host-pid @(:attested-host-pid session)
+        details (proc-details host-pid)]
+    (require-valid! (and details (= (:process-group session) (:pgid details))
+                         (= namespace-pid (peek (:ns-pids details)))
+                         (> (count (:ns-pids details)) 1))
+                    :pid "Attested JVM identity changed before namespace pin")
+    (pid-namespace/watch! {:pid host-pid :start-ticks (:start-ticks details)
+                           :pgid (:pgid details) :namespace-pid namespace-pid})))
+
 (defn- verify-process-termination! [session]
   (let [^Process process (:process session)]
     (require-valid! (some? process) :termination-unverified
@@ -359,7 +370,8 @@
       (require-valid! (= (.pid process) (:process-group session))
                       :termination-unverified "Process group identity changed")
       (require-valid! (empty? (group-members! (:process-group session)))
-                      :termination-unverified "Production JVM group still contains live members"))
+                      :termination-unverified "Production JVM group still contains live members")
+      (pid-namespace/verify-terminated! (:pid-namespace-watch session)))
     {:pid (.pid process)
      :exit-code (.exitValue process)
      :process-group (:process-group session)
@@ -639,6 +651,7 @@
           listener (atom nil)
           process (atom nil)
           channel (atom nil)
+          namespace-watch (atom nil)
           session-base {:identity identity :socket-dir socket-dir
                         :admitted? admitted?
                         :startup-timeout-ms startup-ms :shutdown-timeout-ms shutdown-ms}]
@@ -678,8 +691,13 @@
                                 :type :hello :seq 0} identity)
                 ready (bounded-exchange! session request startup-ms)]
             (verify-reply! session request ready #{:ready})
+            ;; Admission requires the actual namespace init to be pinned
+            ;; before the first claim. A probe or a numeric PGID is not enough.
+            (when admitted?
+              (reset! namespace-watch (pin-namespace! session (:pid ready))))
             (reset! (:phase session) :active)
-            (assoc session :pid (:pid ready)
+            (assoc session :pid-namespace-watch @namespace-watch
+                           :pid (:pid ready)
                            :namespace-pid (:pid ready)
                            :host-jvm-pid @(:attested-host-pid session)
                            :dump-target (dump-target
@@ -689,9 +707,12 @@
         (catch Throwable t
           (close-quietly! @channel)
           (close-quietly! @listener)
-          (stop-child! @process admitted?)
-          (Files/deleteIfExists (.resolve socket-dir "control.sock"))
-          (Files/deleteIfExists socket-dir)
+          (try
+            (stop-child! @process admitted?)
+            (Files/deleteIfExists (.resolve socket-dir "control.sock"))
+            (Files/deleteIfExists socket-dir)
+            (finally
+              (when @namespace-watch (pid-namespace/cancel! @namespace-watch))))
           (throw t))))))
 
 (defn run!

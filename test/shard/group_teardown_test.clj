@@ -34,7 +34,7 @@
         ;; Fixture descendants have bounded lifetimes. Never signal a bare
         ;; group after the wrapper's death even in test cleanup.
         (loop [attempt 0]
-          (when (and (< attempt 80) (seq (members (.pid process))))
+          (when (and (< attempt 250) (seq (members (.pid process))))
             (Thread/sleep 100)
             (recur (inc attempt))))
         (is (not (.isAlive process)))
@@ -129,7 +129,7 @@
        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
        "if os.fork() == 0:\n"
        "    pathlib.Path(sys.argv[1]).touch()\n"
-       "    time.sleep(6)\n"
+       "    time.sleep(20)\n"
        "    os._exit(0)\n"
        "else:\n"
        "    time.sleep(10)\n"))
