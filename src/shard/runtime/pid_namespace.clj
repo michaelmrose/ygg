@@ -8,7 +8,11 @@
 
 (def ^:private watcher-script
   (str "import os, select, signal, sys\n"
-       "pid, ticks, pgid, inner = map(int, sys.argv[1:])\n"
+       "owner_pid, pid, ticks, pgid, inner = map(int, sys.argv[1:])\n"
+       "os.setsid()\n"
+       "assert os.getppid() == owner_pid\n"
+       "owner = os.pidfd_open(owner_pid)\n"
+       "assert os.getppid() == owner_pid\n"
        "def details(pid):\n"
        "    with open('/proc/%d/stat' % pid) as f: row = f.read().rsplit(')', 1)[1].split()\n"
        "    with open('/proc/%d/status' % pid) as f:\n"
@@ -33,26 +37,33 @@
        "    try:\n"
        "        assert alive(init) and details(current) == row\n"
        "        assert alive(target) and details(pid) == original\n"
-       "        print('READY %d %d %s' % (current, row[2], ns), flush=True)\n"
-       "        poll = select.poll(); poll.register(init, select.POLLIN); poll.register(0, select.POLLHUP | select.POLLIN)\n"
+       "        def terminate():\n"
+       "            try: signal.pidfd_send_signal(init, signal.SIGKILL)\n"
+       "            except ProcessLookupError: pass\n"
+       "        poll = select.poll(); poll.register(init, select.POLLIN)\n"
+       "        poll.register(owner, select.POLLIN); poll.register(0, select.POLLHUP | select.POLLIN)\n"
+       "        try: print('READY %d %d %s' % (current, row[2], ns), flush=True)\n"
+       "        except BrokenPipeError: terminate()\n"
+       "        outcome = 0\n"
        "        while True:\n"
        "            events = dict(poll.poll())\n"
-       "            if events.get(init, 0) & select.POLLIN: sys.exit(0)\n"
-       "            if 0 in events:\n"
-       "                if os.read(0, 1) != b'K': sys.exit(2)\n"
-       "                try: signal.pidfd_send_signal(init, signal.SIGKILL)\n"
-       "                except ProcessLookupError: pass\n"
-       "                poll.unregister(0)\n"
+       "            if events.get(init, 0) & select.POLLIN: sys.exit(outcome)\n"
+       "            if owner in events or 0 in events:\n"
+       "                if owner not in events and os.read(0, 1) not in (b'K', b''): outcome = 2\n"
+       "                terminate()\n"
+       "                poll.unregister(0); poll.unregister(owner)\n"
        "    finally: os.close(init)\n"
-       "finally: os.close(target)\n"))
+       "finally: os.close(target); os.close(owner)\n"))
 
 (defn cancel! [{:keys [^Process process cancelled? reader]}]
   (when cancelled? (reset! cancelled? true))
   (when process
     (.close (.getOutputStream process))
-    (when-not (.waitFor process 1 TimeUnit/SECONDS)
-      (.destroyForcibly process)
-      (.waitFor process 1 TimeUnit/SECONDS)))
+    ;; EOF requests fail-closed retirement. Never kill the only helper
+    ;; holding the init pidfd merely because retirement is taking longer.
+    (when-not (.waitFor process 3 TimeUnit/SECONDS)
+      (throw (ex-info "Cancelled namespace watcher has not retired"
+                      {:reason :namespace-termination-unverified}))))
   (when reader (.close reader)))
 
 (defn watch!
@@ -60,7 +71,8 @@
    attested JVM. No numeric signalling or host-namespace fallback."
   [{:keys [pid start-ticks pgid namespace-pid]}]
   (let [builder (doto (ProcessBuilder. ^java.util.List
-                       ["python3" "-I" "-c" watcher-script (str pid)
+                       ["python3" "-I" "-c" watcher-script
+                        (str (.pid (java.lang.ProcessHandle/current))) (str pid)
                         (str start-ticks) (str pgid) (str namespace-pid)])
                   (.redirectError ProcessBuilder$Redirect/INHERIT))
         process (.start builder)
@@ -76,7 +88,9 @@
         (assoc watcher :reader reader :init-pid (Long/parseLong init)
                        :init-start-ticks ticks :namespace ns-id))
       (catch Throwable t
-        (cancel! watcher)
+        (try (cancel! watcher)
+             (catch Throwable cleanup
+               (when-not (identical? cleanup t) (.addSuppressed cleanup t))))
         (throw t)))))
 
 (defn verify-terminated!

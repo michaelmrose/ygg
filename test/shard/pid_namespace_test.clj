@@ -324,3 +324,95 @@
           (when (.isAlive process) (.destroyForcibly process))
           (.waitFor process 5 TimeUnit/SECONDS))
         (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest abrupt-worker-death-retires-pinned-namespace
+  (let [root (.toFile (Files/createTempDirectory "shard-owner-death-" (make-array FileAttribute 0)))
+        sandbox (.start (ProcessBuilder. ["setsid" "unshare" "-Urpf" "python3" "-c" fixture-script (str root)]))
+        owner (atom nil)]
+    (try
+      (let [target (read-ready root "target") escaped (read-ready root "escaped")
+            init (read-ready root "init")
+            marker (io/file root "watcher")
+            bb (.getCanonicalPath (io/file "/proc/self/exe"))
+            expression (str "(require '[shard.runtime.pid-namespace :as custody]) "
+                            "(let [w (custody/watch! " (pr-str target) ")] "
+                            "(spit " (pr-str (str marker)) " (pr-str {:pid (.pid (:process w)) :init-pid (:init-pid w)})) "
+                            "(Thread/sleep 20000))")]
+        (reset! owner (.start (ProcessBuilder. [bb "-cp" (.getCanonicalPath (io/file "src")) "-e" expression])))
+        (let [watcher (read-ready root "watcher")]
+          (is (= (:pid init) (:init-pid watcher)))
+          (is (live? (:pid watcher)))
+          (is (live? (:pid escaped)))
+          (is (not= (:pgid target) (:pgid escaped)))
+          ;; No shutdown hook or cancellation API is called in the owner.
+          (.destroyForcibly ^Process @owner)
+          (is (.waitFor ^Process @owner 5 TimeUnit/SECONDS))
+          (is (= 137 (.exitValue ^Process @owner)))
+          (is (.waitFor sandbox 5 TimeUnit/SECONDS))
+          (is (not (live? (:pid init))))
+          (is (not (live? (:pid target))))
+          (is (not (live? (:pid escaped))))
+          (loop [n 0]
+            (when (and (< n 300) (live? (:pid watcher)))
+              (Thread/sleep 10) (recur (inc n))))
+          (is (not (live? (:pid watcher))))))
+      (finally
+        (when-let [^Process p @owner]
+          (when (.isAlive p) (.destroyForcibly p))
+          (.waitFor p 5 TimeUnit/SECONDS))
+        (spit (io/file root "stop") "stop")
+        (when-not (.waitFor sandbox 5 TimeUnit/SECONDS) (.destroyForcibly sandbox))
+        (doseq [f (reverse (file-seq root))] (.delete f))))))
+
+(deftest owner-pidfd-detects-death-even-while-control-pipe-remains-open
+  (let [root (.toFile (Files/createTempDirectory "shard-owner-pipe-" (make-array FileAttribute 0)))
+        sandbox (.start (ProcessBuilder. ["setsid" "unshare" "-Urpf" "python3" "-c" fixture-script (str root)]))
+        owner (atom nil)
+        fixture (str "import os, pathlib, subprocess, sys, time\n"
+                     "root = pathlib.Path(sys.argv[1])\n"
+                     "w = subprocess.Popen(['python3', '-I', '-c', sys.argv[2], str(os.getpid()), *sys.argv[3:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                     "ready = w.stdout.readline().decode().split()\n"
+                     "assert ready[0] == 'READY'\n"
+                     "keeper = os.fork()\n"
+                     "if keeper == 0:\n"
+                     "    for i in range(1500):\n"
+                     "        if (root / 'keeper-stop').exists(): break\n"
+                     "        time.sleep(.01)\n"
+                     "    os._exit(0)\n"
+                     "(root / 'owner-ready.tmp').write_text('{:keeper %d :init-pid %s :watcher %d}' % (keeper, ready[1], w.pid))\n"
+                     "(root / 'owner-ready.tmp').rename(root / 'owner-ready')\n"
+                     "time.sleep(20)\n")]
+    (try
+      (let [target (read-ready root "target") escaped (read-ready root "escaped")
+            init (read-ready root "init") script @(ns-resolve 'shard.runtime.pid-namespace 'watcher-script)]
+        (reset! owner (.start (ProcessBuilder. (into ["python3" "-I" "-c" fixture (str root) script]
+                                                     (mapv #(str (get target %)) [:pid :start-ticks :pgid :namespace-pid])))))
+        (let [{:keys [keeper init-pid watcher]} (read-ready root "owner-ready")]
+          (is (= (:pid init) init-pid))
+          (is (live? keeper))
+          (is (live? watcher))
+          (is (live? (:pid escaped)))
+          (.destroyForcibly ^Process @owner)
+          (is (.waitFor ^Process @owner 5 TimeUnit/SECONDS))
+          (is (.waitFor sandbox 5 TimeUnit/SECONDS))
+          (is (live? keeper) "Inherited pipe writer remains open")
+          (is (not (live? (:pid init))))
+          (is (not (live? (:pid target))))
+          (is (not (live? (:pid escaped))))
+          (loop [n 0]
+            (when (and (< n 300) (live? watcher))
+              (Thread/sleep 10) (recur (inc n))))
+          (is (not (live? watcher)))))
+      (finally
+        (spit (io/file root "keeper-stop") "stop")
+        (when-let [^Process p @owner]
+          (when (.isAlive p) (.destroyForcibly p))
+          (.waitFor p 5 TimeUnit/SECONDS))
+        (spit (io/file root "stop") "stop")
+        (when-not (.waitFor sandbox 5 TimeUnit/SECONDS) (.destroyForcibly sandbox))
+        (when (.isFile (io/file root "owner-ready"))
+          (let [keeper (:keeper (read-ready root "owner-ready"))]
+            (loop [n 0]
+              (when (and (< n 100) (live? keeper))
+                (Thread/sleep 10) (recur (inc n))))))
+        (doseq [f (reverse (file-seq root))] (.delete f))))))
