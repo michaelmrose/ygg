@@ -1,6 +1,7 @@
 (ns shard.worker-observation
   "Retain supervisor observations of worker wrappers, not native custody proof."
-  (:require [clojure.java.io :as io])
+  (:require [clojure.java.io :as io]
+            [shard.native-worker-observation :as native])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.time Instant]
@@ -42,24 +43,39 @@
     (assoc worker :observed-process process
                   :launch-observation (publish! run record))))
 
+(defn- native-record [launch event sample]
+  (merge (select-keys launch [:clone-index :phase :runtime :clone :run-directory
+                             :inventory-sha256 :launch-id :pid :launch-requested-at
+                             :launch-observed-at :exit-code :exit-observed-at])
+         {:format :shard/native-wrapper-observation :version 1
+          :event event :scope :wrapper-boundary-samples :sample sample}))
+
 (defn launch-registered!
   "The coordinator calls this under its shutdown lock. Register the child
    before publishing; a publication failure must not escape teardown."
   [run manifest clone started launch!]
-  (let [requested-at (Instant/now)
+  (let [before (native/workspace-sample (:mountpoint clone))
+        requested-at (Instant/now)
         worker (launch!)]
     (swap! started conj worker)
-    (record-launch! run manifest clone worker requested-at)))
+    (let [bound (record-launch! run manifest clone worker requested-at)
+          sample (native/launch-sample before (:workspace worker) (:process worker))]
+      (publish! run (native-record (:launch-observation bound) :native-launch-observation sample))
+      (assoc bound :native-launch-sample sample))))
 
 (defn record-exit!
   "Observe termination through the same registered Process, before handoff.
    An exit is not evidence that all descendants or mounts are safe."
-  [run {:keys [process observed-process launch-observation]}]
+  [run {:keys [process observed-process launch-observation native-launch-sample workspace]}]
   (when-not (and launch-observation (instance? Process process)
                  (identical? process observed-process)
                  (= (:pid launch-observation) (.pid ^Process process))
                  (not (.isAlive ^Process process)))
     (throw (ex-info "Worker exit has not been observed for this launch" {})))
-  (publish! run (assoc launch-observation :event :exit
-                       :exit-code (.exitValue ^Process process)
-                       :exit-observed-at (str (Instant/now)))))
+  (let [exit (publish! run (assoc launch-observation :event :exit
+                                  :exit-code (.exitValue ^Process process)
+                                  :exit-observed-at (str (Instant/now))))]
+    (when native-launch-sample
+      (publish! run (native-record exit :native-retirement-observation
+                                   (native/retirement-sample native-launch-sample workspace))))
+    exit))
