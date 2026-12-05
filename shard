@@ -26,6 +26,7 @@
          '[clojure.string :as str]
          '[shard.runtime.jvm-session :as jvm-session]
          '[shard.runtime.pid-namespace :as pid-namespace]
+         '[shard.runtime.namespace-custody :as namespace-custody]
          '[shard.timeout-policy :as timeout-policy]
          '[shard.prompt-broker :as prompt-broker]
          '[shard.job-abort :as job-abort]
@@ -3297,6 +3298,7 @@
    (let [log (io/file run (if (zero? phase)
                             (str "worker-" index ".log")
                             (str "worker-" index "-phase-" phase ".log")))
+         custody-dir (namespace-custody/create-phase! run index phase)
          argv (into command (cond-> ["worker" (str run) (str workspace)
                                      (name runtime) "60000"]
                               (zero? phase) (conj (str index))))
@@ -3306,11 +3308,12 @@
      (if admitted-head
        (.put env preflight-binding admitted-head)
        (.remove env preflight-binding))
+     (.put env namespace-custody/environment-key custody-dir)
      (.directory b (io/file workspace))
      (.redirectErrorStream b true)
      (.redirectOutput b (ProcessBuilder$Redirect/to log))
      {:index index :runtime runtime :phase phase :workspace workspace
-      :log log :process (.start b)})))
+      :log log :custody-dir custody-dir :process (.start b)})))
 
 (defn- wait-worker-until! [^Process process deadline]
   ;; All workers in a phase share a monotonic deadline. A slow earlier
@@ -3546,6 +3549,7 @@
                                        "runtime" runtime "phase" phase exit))
                           _ (flush)
                           _ (require-normal-worker-exits! outcomes)
+                          _ (doseq [worker finished] (namespace-custody/verify-phase! worker))
                           _ (require! (not @interrupted?)
                                       "Shard run interrupted; clones retained")
                           ;; Read immutable receipts after each observed exit.
@@ -3613,7 +3617,8 @@
         (binding [*out* *err*]
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
         (locking started (terminate-workers! @started))
-        (try (assert-no-running-sessions! run manifest)
+        (try (doseq [worker @started] (namespace-custody/verify-phase! worker))
+             (assert-no-running-sessions! run manifest)
              (catch Exception ex
                (binding [*out* *err*]
                  (println "SHARD UNSAFE TO CLEAN:" (.getMessage ex))))))))))

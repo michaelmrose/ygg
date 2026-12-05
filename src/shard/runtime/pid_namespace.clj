@@ -2,7 +2,8 @@
   "Pin the init process of an admitted child PID namespace until retirement.
    This covers namespace descendants, not arbitrary host processes."
   (:require [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [shard.runtime.namespace-custody :as custody])
   (:import [java.lang ProcessBuilder$Redirect]
            [java.util.concurrent TimeUnit]))
 
@@ -86,7 +87,7 @@
         (when-not (and init (.isAlive process))
           (throw (ex-info "Cannot pin admitted PID namespace init" {:pid pid})))
         (assoc watcher :reader reader :init-pid (Long/parseLong init)
-                       :init-start-ticks ticks :namespace ns-id))
+                       :init-start-ticks ticks :namespace ns-id :custody (atom nil)))
       (catch Throwable t
         (try (cancel! watcher)
              (catch Throwable cleanup
@@ -103,6 +104,7 @@
                  (not @cancelled?))
     (throw (ex-info "Admitted PID namespace init retirement unverified"
                     {:reason :namespace-termination-unverified})))
+  (when-let [record (some-> (:custody watcher) deref)] (custody/retire! record))
   (when reader (.close reader))
   (select-keys watcher [:init-pid :init-start-ticks :namespace]))
 
@@ -127,9 +129,14 @@
   (when-not (and (.isAlive process) watcher (not @(:cancelled? watcher))
                  (.isAlive ^Process (:process watcher)))
     (throw (ex-info "Subprocess namespace gate is not admitted" {})))
-  (with-open [stream (.getOutputStream process)]
-    (.write stream 1)
-    (.flush stream)))
+  ;; Registration must precede release, even if the worker dies immediately.
+  (locking watcher
+    (when-let [binding (:custody watcher)]
+      (when @binding (throw (ex-info "Namespace gate already registered" {})))
+      (reset! binding (custody/register! watcher)))
+    (with-open [stream (.getOutputStream process)]
+      (.write stream 1)
+      (.flush stream))))
 
 (defn force-terminate!
   "Request SIGKILL of the original pinned namespace init, never a numeric
