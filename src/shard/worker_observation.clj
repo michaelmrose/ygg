@@ -1,7 +1,8 @@
 (ns shard.worker-observation
   "Retain supervisor observations of worker wrappers, not native custody proof."
   (:require [clojure.java.io :as io]
-            [shard.native-worker-observation :as native])
+            [shard.native-worker-observation :as native]
+            [shard.zfs-worker-observation :as zfs])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
            [java.time Instant]
@@ -50,17 +51,24 @@
          {:format :shard/native-wrapper-observation :version 1
           :event event :scope :wrapper-boundary-samples :sample sample}))
 
+(defn- zfs-record [wrapper event samples]
+  (assoc (native-record wrapper event samples)
+         :format :shard/zfs-wrapper-observation :scope :dataset-boundary-samples))
+
 (defn launch-registered!
   "The coordinator calls this under its shutdown lock. Register the child
    before publishing; a publication failure must not escape teardown."
   [run manifest clone started launch!]
   (let [before (native/workspace-sample (:mountpoint clone))
+        before-zfs (zfs/sample clone before)
         requested-at (Instant/now)
         worker (launch!)]
     (swap! started conj worker)
     (let [bound (record-launch! run manifest clone worker requested-at)
           sample (native/launch-sample before (:workspace worker) (:process worker))]
       (publish! run (native-record (:launch-observation bound) :native-launch-observation sample))
+      (publish! run (zfs-record (:launch-observation bound) :zfs-launch-observation
+                                {:before before-zfs :after (zfs/sample clone (:after sample))}))
       (assoc bound :native-launch-sample sample))))
 
 (defn record-exit!
@@ -76,6 +84,8 @@
                                   :exit-code (.exitValue ^Process process)
                                   :exit-observed-at (str (Instant/now))))]
     (when native-launch-sample
-      (publish! run (native-record exit :native-retirement-observation
-                                   (native/retirement-sample native-launch-sample workspace))))
+      (let [retired (native/retirement-sample native-launch-sample workspace)]
+        (publish! run (native-record exit :native-retirement-observation retired))
+        (publish! run (zfs-record exit :zfs-retirement-observation
+                                  {:retirement (zfs/sample (:clone exit) (:workspace retired))}))))
     exit))
