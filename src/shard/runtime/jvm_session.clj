@@ -842,6 +842,8 @@
       (require-valid! (not (contains? @(:completed-job-ids session) job-id))
                       :duplicate-job "Job already addressed to this JVM")
       (try
+        (when (:admitted? session)
+          (namespace-custody/record-persistent-dispatch! session request))
         (let [reply (->> (bounded-exchange! session request (long timeout-ms) observe! decide!)
                          (complete-result! session request))]
           (swap! (:completed-job-ids session) conj job-id)

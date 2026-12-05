@@ -3555,6 +3555,7 @@
                           _ (flush)
                           _ (require-normal-worker-exits! outcomes)
                           _ (doseq [worker finished] (namespace-custody/verify-phase! (assoc worker :inventory-sha256 (:inventory-sha256 manifest)
+                                                                            :jobs (:jobs manifest)
                                                                             :execution-kind (runtime-execution manifest (:runtime worker)))))
                           _ (require! (not @interrupted?)
                                       "Shard run interrupted; clones retained")
@@ -3624,6 +3625,7 @@
           (println "SHARD RUN INTERRUPTED; workspaces retained"))
         (locking started (terminate-workers! @started))
         (try (doseq [worker @started] (namespace-custody/verify-phase! (assoc worker :inventory-sha256 (:inventory-sha256 manifest)
+                                                                            :jobs (:jobs manifest)
                                                                             :execution-kind (runtime-execution manifest (:runtime worker)))))
              (assert-no-running-sessions! run manifest)
              (catch Exception ex

@@ -26,7 +26,7 @@
                                :runtime-fingerprint inventory}}))
 
 (defn- worker [directory owner kind]
-  {:custody-dir directory :process owner :index 1 :phase 0 :runtime :test :inventory-sha256 inventory :execution-kind kind})
+  {:custody-dir directory :process owner :index 1 :phase 0 :runtime :test :inventory-sha256 inventory :execution-kind kind :jobs []})
 
 (defn- exercise! [mode check!]
   (let [root (.toFile (Files/createTempDirectory "custody-phase-" (make-array FileAttribute 0)))
