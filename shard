@@ -28,7 +28,8 @@
          '[shard.timeout-policy :as timeout-policy]
          '[shard.prompt-broker :as prompt-broker]
          '[shard.job-abort :as job-abort]
-         '[shard.assurance-selection :as assurance-selection])
+         '[shard.assurance-selection :as assurance-selection]
+         '[shard.worker-observation :as worker-observation])
 (import '[java.nio.file Files FileAlreadyExistsException LinkOption
           StandardCopyOption Path]
         '[java.nio.file.attribute FileAttribute PosixFilePermissions]
@@ -3477,11 +3478,11 @@
                   (locking started
                     (require! (not @interrupted?)
                               "Shard run interrupted before worker launch; clones retained")
-                    (let [worker (if (zero? phase)
-                                   (start-worker! script run workspace runtime index admitted-head)
-                                   (start-worker! script run workspace runtime index admitted-head phase))]
-                      (swap! started conj worker)
-                      worker)))]
+                    (worker-observation/launch-registered!
+                     run manifest (nth clones (dec index)) started
+                     #(if (zero? phase)
+                        (start-worker! script run workspace runtime index admitted-head)
+                        (start-worker! script run workspace runtime index admitted-head phase)))))]
     (register-shutdown-hook!
       (fn []
         (try
@@ -3528,7 +3529,10 @@
                   (if (empty? finished)
                     (do (Thread/sleep 100)
                         (recur active exits phases retired))
-                    (let [outcomes (mapv worker-exit-outcome finished)
+                    (let [outcomes (mapv (fn [worker]
+                                           (worker-observation/record-exit! run worker)
+                                           (worker-exit-outcome worker))
+                                         finished)
                           _ (doseq [{:keys [worker runtime phase exit]} outcomes]
                               (println "SHARD WORKER EXIT" worker
                                        "runtime" runtime "phase" phase exit))
