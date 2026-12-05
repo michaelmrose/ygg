@@ -103,12 +103,67 @@
                                     (not (#{"Z" "X"} (:state details))))
                            details))))) entries)))
 
-(defn- signal-group! [signal pgid]
-  (let [p (.start (ProcessBuilder. ^java.util.List
-                                   ["kill" (str "-" signal) "--" (str "-" pgid)]))]
-    (require-valid! (.waitFor p 3 TimeUnit/SECONDS)
-                    :termination-unverified "Group signal helper did not exit")
-    (zero? (.exitValue p))))
+(def ^:private group-pidfd-script
+  ;; Pin all observed identities before delivering any signal. A pidfd
+  ;; never retargets a recycled PID. Keep the leader until last; refuse
+  ;; if it is lost before a later delivery. Membership is still sampled.
+  (str "import os, select, signal, sys\n"
+       "kind, pgid, *args = sys.argv[1:]\n"
+       "pgid = int(pgid)\n"
+       "sig = {'TERM': signal.SIGTERM, 'KILL': signal.SIGKILL}[kind]\n"
+       "targets = [(int(args[i]), args[i+1]) for i in range(0, len(args), 2)]\n"
+       "assert targets and targets[-1][0] == pgid\n"
+       "assert len({pid for pid, _ in targets}) == len(targets)\n"
+       "handles = []\n"
+       "def verify(pid, ticks, fd):\n"
+       "    poller = select.poll()\n"
+       "    poller.register(fd, select.POLLIN)\n"
+       "    if poller.poll(0): raise RuntimeError('Process exited')\n"
+       "    with open('/proc/%d/stat' % pid) as f:\n"
+       "        fields = f.read().rsplit(')', 1)[1].split()\n"
+       "    if fields[19] != ticks or int(fields[2]) != pgid or fields[0] in ('Z', 'X'):\n"
+       "        raise RuntimeError('Process identity or membership changed')\n"
+       "    if poller.poll(0): raise RuntimeError('Process exited during observation')\n"
+       "try:\n"
+       "    for pid, ticks in targets:\n"
+       "        fd = os.pidfd_open(pid)\n"
+       "        handles.append((pid, ticks, fd))\n"
+       "        verify(pid, ticks, fd)\n"
+       "    leader = handles[-1]\n"
+       "    for target in handles:\n"
+       "        verify(*leader)\n"
+       "        verify(*target)\n"
+       "        signal.pidfd_send_signal(target[2], sig)\n"
+       "finally:\n"
+       "    for _, _, fd in handles: os.close(fd)\n"))
+
+(defn- signal-group! [signal leader]
+  (let [pgid (:pgid leader)
+        members (group-members! pgid)
+        identity #(select-keys % [:pid :pgid :start-ticks])
+        observed (some #(when (= pgid (:pid %)) (identity %)) members)]
+    (require-valid! (= leader observed) :termination-unverified
+                    "Sandbox group leader missing from delivery snapshot")
+    (let [targets (conj (vec (remove #(= pgid (:pid %)) members)) leader)
+          argv (into ["python3" "-I" "-c" group-pidfd-script signal (str pgid)]
+                     (mapcat (fn [{:keys [pid start-ticks]}] [(str pid) start-ticks]) targets))]
+      (try
+        (let [builder (doto (ProcessBuilder. ^java.util.List argv)
+                        (.redirectErrorStream true)
+                        (.redirectOutput ProcessBuilder$Redirect/INHERIT))
+              helper (.start builder)]
+          (try
+            (require-valid! (and (.waitFor helper 3 TimeUnit/SECONDS)
+                                 (zero? (.exitValue helper)))
+                            :termination-unverified "Pidfd group delivery failed; refusing numeric fallback")
+            (finally
+              (when (.isAlive helper)
+                (.destroyForcibly helper)
+                (.waitFor helper 1 TimeUnit/SECONDS)))))
+        (catch clojure.lang.ExceptionInfo ex (throw ex))
+        (catch Exception ex
+          (refuse! :termination-unverified "Pidfd group delivery unavailable; refusing numeric fallback"
+                   {:cause (.getMessage ex)}))))))
 
 (defn- live-group-leader [^Process process]
   (when (.isAlive process)
@@ -133,11 +188,11 @@
 (defn- signal-owned-group! [^Process process leader signal]
   ;; The original observation is not sufficient after a wait or group scan.
   ;; A dead/replaced wrapper cannot authorize another numeric group signal.
-  ;; This is a point check, not an atomic kernel group-identity capability.
+  ;; The helper pins individual targets; group membership is not atomic.
   (require-valid! (= leader (live-group-leader process))
                   :termination-unverified
                   "Sandbox group ownership changed; refusing further signal")
-  (signal-group! signal (:pgid leader)))
+  (signal-group! signal leader))
 
 (defn- stop-child!
   "Terminate a test child directly, or a production process group; refuse

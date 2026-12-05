@@ -65,9 +65,9 @@
     (fn [process members]
       (let [signal (private-var 'signal-group!) real-signal @signal events (atom [])
             proof (with-redefs-fn
-                    {signal (fn [kind pgid]
-                              (swap! events conj [kind pgid])
-                              (real-signal kind pgid))}
+                    {signal (fn [kind leader]
+                              (swap! events conj [kind (:pgid leader)])
+                              (real-signal kind leader))}
                     #(runtime/terminate-owned-subprocess! process))]
         (is (= [["TERM" (.pid process)] ["KILL" (.pid process)]] @events))
         (is (= :verified (:status proof)))
@@ -80,9 +80,9 @@
     (fn [process members]
       (let [signal (private-var 'signal-group!) real-signal @signal events (atom [])
             refusal (with-redefs-fn
-                      {signal (fn [kind pgid]
-                                (swap! events conj [kind pgid])
-                                (real-signal kind pgid))}
+                      {signal (fn [kind leader]
+                                (swap! events conj [kind (:pgid leader)])
+                                (real-signal kind leader))}
                       #(capture-refusal (fn [] (runtime/terminate-owned-subprocess! process))))]
         (is (= [["TERM" (.pid process)]] @events))
         (is (= :termination-unverified (:shard.runtime.jvm-session/reason (ex-data refusal))))
@@ -123,3 +123,40 @@
         (is (= :termination-unverified (:shard.runtime.jvm-session/reason (ex-data refusal))))
         (is (empty? @events))
         (is (.isAlive process))))))
+
+(def ^:private resistant-group
+  (str "import os, signal, sys, time, pathlib\n"
+       "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+       "if os.fork() == 0:\n"
+       "    pathlib.Path(sys.argv[1]).touch()\n"
+       "    time.sleep(6)\n"
+       "    os._exit(0)\n"
+       "else:\n"
+       "    time.sleep(10)\n"))
+
+(deftest pidfd-delivery-terminates-multiple-observed-members
+  (exercise! resistant-group
+    (fn [process members]
+      (let [pgid (.pid process)]
+        (is (= 2 (count (members pgid))))
+        (is (= :verified (:status (runtime/terminate-owned-subprocess! process))))
+        (is (not (.isAlive process)))
+        (is (empty? (members pgid)))))))
+
+(deftest substituted-member-identity-refuses-before-delivery
+  (exercise! resistant-group
+    (fn [process members]
+      (let [pgid (.pid process) scan (private-var 'group-members!)
+            leader ((private-var 'verify-group-leader!) process)
+            deliver! (private-var 'signal-group!)
+            observed (members pgid)
+            refusal (with-redefs-fn
+                      {scan (fn [_] (mapv #(if (= pgid (:pid %)) %
+                                            (assoc % :start-ticks "0")) observed))}
+                      #(capture-refusal (fn [] (deliver! "KILL" leader))))]
+        (is (= 2 (count observed)))
+        (is (= :termination-unverified (:shard.runtime.jvm-session/reason (ex-data refusal))))
+        (is (.isAlive process))
+        (is (= (set (map :pid observed)) (set (map :pid (members pgid)))))
+        ;; Real verified delivery must still work after the refused sample.
+        (is (= :verified (:status (runtime/terminate-owned-subprocess! process))))))))
