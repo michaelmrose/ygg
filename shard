@@ -3829,6 +3829,19 @@
     (assert-no-running-abort-groups! report)
     report))
 
+(defn- finish-completed-run! [root opts {:keys [run report]}]
+  ;; Managed assurance must retain the exact stopped workspaces for the
+  ;; independent Gesso custody observation. Ordinary test runs still clean.
+  ;; Called only after complete-run-report! checks the basket and retirement.
+  (require! (#{:pass :fail} (:overall report))
+            "Run is incomplete; preserve clones and results")
+  (if (:assurance-run opts)
+    (println "SHARD RETAINED" (str run) "managed assurance; clean explicitly after qualification")
+    (do (command! root ["ygg" "clean"])
+        (println "SHARD CLEANED" (str run))))
+  (flush)
+  (if (= :pass (:overall report)) 0 1))
+
 (defn- run! [opts]
   (let [root (.getCanonicalFile (io/file (System/getProperty "user.dir")))
         _ (ensure-root-basket! root)]
@@ -3927,11 +3940,9 @@
                       (execute-workers! run clones manifest
                                         (when preflight head))
                       {:run run :report (complete-run-report! run manifest)})))]
-            (command! root ["ygg" "clean"])
-            (println "SHARD CLEANED" (str (:run outcome)))
-            (flush)
-            (when-not (= :pass (get-in outcome [:report :overall]))
-              (System/exit 1))))))))
+            (let [exit (finish-completed-run! root opts outcome)]
+              (when-not (zero? exit)
+                (System/exit exit)))))))))
 
 (defn -main [& args]
   (try
