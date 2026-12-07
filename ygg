@@ -949,6 +949,7 @@
            "  ygg model [-n N]           Recursively run gesso.model JVM tests"
            "  ygg gesso.model [-n N]     Same test selection, explicit namespace"
            "  ygg gesso.live.application-preflight [-n N]"
+           "  ygg failed [-n N] [timeout options] [ROOT]  Rerun unsuccessful jobs (latest run must be complete)"
            "  ygg create [-n N] [ROOT]"
            "  ygg status [--edn] [ROOT]"
            "  ygg clean [ROOT]"
@@ -968,6 +969,7 @@
            "             Names are discovered from Gesso's test runner at invocation;"
            "             no prewritten inventory or file paths are required."
            "             Defaults to -n 1; -n N uses parallel Shard workers."
+           "  failed     Reuses the last run worker count unless -n or ygg.edn :n is supplied."
            ""
            "Workspace commands:"
            "  create     Snapshot the root ZFS dataset and mount N verified clones"
@@ -1020,6 +1022,7 @@
            ""
            "Gesso integration (commands run from the Gesso repository):"
            "  bb test -n 6               Run all selected test jobs through Ygg/Shard."
+           "  bb test:failed -n 6        Rerun unsuccessful jobs and required prerequisites."
            "  bb test:browser:integration -n 1  Run that gate in one isolated worker."
            "  ygg explain               Inspect failures in the latest published run."
            "  ygg jobs --all             Review all measured job durations."
@@ -1083,7 +1086,7 @@
           (= "--edn" x)
           (do (when (:edn? parsed) (fail! "Duplicate --edn"))
               (recur (next xs) (assoc parsed :edn? true)))
-          (#{"create" "clean" "reset" "status" "tail" "report" "explain" "jobs" "timeline" "test"} x)
+          (#{"create" "clean" "reset" "status" "tail" "report" "explain" "jobs" "timeline" "test" "failed"} x)
           (do (when (:action parsed) (fail! "Multiple actions"))
               (recur (next xs) (assoc parsed :action (keyword x))))
           (str/starts-with? x "-") (fail! (str "Unrecognized option: " x))
@@ -1144,7 +1147,7 @@
         (with-file-lock (run-lock-path root) "Shard run lock remains held; retry reset"
           #(with-lock root
              (fn [] (with-worker-idle root (fn [] (clean! root source true))))))))))
-(defn- run-path-tests! [root selection n namespace? timeout-args]
+(defn- run-selected-tests! [root selection n kind timeout-args]
   ;; Ygg is the user-facing interface; Shard remains the single coordinator.
   ;; The sibling executable is mandatory: never execute an unrelated `shard`
   ;; binary from PATH and silently lose the versioned admission policy.
@@ -1157,8 +1160,12 @@
         cmd (vec (concat (if (.canExecute sibling)
                            [(.getCanonicalPath sibling)]
                            ["bb" (.getCanonicalPath sibling)])
-                         ["run" "--workers" (str n)
-                          (if namespace? "--namespace" "--path") selection]
+                         [(if (= kind :failed) "failed" "run")]
+                         (when n ["--workers" (str n)])
+                         (case kind
+                           :namespace ["--namespace" selection]
+                           :path ["--path" selection]
+                           :failed [])
                          (mapcat (fn [flag] (when-let [v (get timeout-args flag)] [flag v]))
                                  ["--timeout" "--soft-timeout" "--timeout-factor"])))
         builder (ProcessBuilder. ^java.util.List cmd)]
@@ -1188,8 +1195,8 @@
         n (or (:n cli) (:n config) 1)]
     (reset! display-mode (select-keys cli [:color :unicode]))
     (when-not (.isDirectory (io/file root)) (fail! "Not a directory"))
-    (when-not (#{:create :clean :reset :status :tail :report :explain :jobs :timeline :test :select} action)
-      (fail! "Specify a test namespace (e.g. model) or create, clean, reset, status, tail, report, explain, jobs, timeline"))
+    (when-not (#{:create :clean :reset :status :tail :report :explain :jobs :timeline :test :select :failed} action)
+      (fail! "Specify a test namespace (e.g. model) or create, clean, reset, status, tail, report, explain, jobs, timeline, failed"))
     (when-not (and (integer? n) (<= 1 n 256))
       (fail! "Clone count must be 1..256"))
     (when (and (:edn? cli) (:timeline? cli))
@@ -1216,16 +1223,17 @@
       (fail! "--run is supported only for tail, report, explain, jobs and timeline"))
     (when (and (#{:tail :report :explain :jobs :timeline} action) (:n cli))
       (fail! "-n is not supported for tail, report, explain, jobs or timeline"))
-    (when (and (seq (:timeout-args cli)) (not (#{:test :select} action)))
-      (fail! "Timeout options are supported only for test path or namespace selection"))
+    (when (and (seq (:timeout-args cli)) (not (#{:test :select :failed} action)))
+      (fail! "Timeout options are supported only for test selection"))
     (when (= action :test)
       (when-not (and (= :test (:action cli))
                      (string? (:root cli))
                      (not (str/blank? (:root cli))))
         (fail! "Usage: ygg test TEST-PATH [-n N]")))
     (case action
-      :test (run-path-tests! root (:root cli) n false (:timeout-args cli))
-      :select (run-path-tests! root (:root cli) n true (:timeout-args cli))
+      :test (run-selected-tests! root (:root cli) n :path (:timeout-args cli))
+      :select (run-selected-tests! root (:root cli) n :namespace (:timeout-args cli))
+      :failed (run-selected-tests! root nil (or (:n cli) (:n config)) :failed (:timeout-args cli))
       :tail (tail! root (cond-> cli (:all? cli) (assoc :mode :all)))
       :report (if (:timeline? cli) (timeline! root cli) (report! root cli))
       :timeline (timeline! root cli)

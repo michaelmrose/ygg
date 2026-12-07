@@ -8,6 +8,7 @@
 ;;        ./shard explain RUN-DIR
 ;;        ./shard gesso-inventory [GESSO-ROOT]  ; EDN on stdout
 ;;        ./shard run --workers N [--scope SCOPE | --path TEST-PATH]
+;;        ./shard failed [--workers N] [timeout options]
 ;;        ./shard run --workers N --inventory COMMAND ARG ...  ; generic projects
 ;;        ./shard run --workers N --assurance-run RUN.edn       ; Gesso frozen selection
 ;; The executable runs from a project's clone, not necessarily from the Ygg
@@ -3716,6 +3717,22 @@
               "Scoped inventory contains an unadmitted or repeated-integrity job"
               {:command command :gate gate})))
 
+(defn- failed-inventory! [ids inventory]
+  ;; Only identities come from history. Commands, runtimes, deadlines and
+  ;; dependency edges are freshly discovered at the current Git revision.
+  (let [jobs (:jobs inventory)
+        by-id (into {} (map (juxt :id identity) jobs))]
+    (require! (= (count jobs) (count by-id)) "Duplicate current job IDs")
+    (let [selected (loop [pending (seq ids) seen #{}]
+                     (if-let [id (first pending)]
+                       (if (contains? seen id)
+                         (recur (next pending) seen)
+                         (let [job (get by-id id)]
+                           (require! job "Failed job or prerequisite absent from current inventory" {:id id})
+                           (recur (concat (next pending) (:depends-on job)) (conj seen id))))
+                       seen))]
+      (assoc inventory :jobs (filterv #(contains? selected (:id %)) jobs)))))
+
 (defn- prepare-run-plan! [root head opts prepared?]
   ;; This entire function can run in parallel with repository integrity.
   ;; Besides discovering and validating every job, it balances provisional
@@ -3728,6 +3745,7 @@
                         :else (or (:inventory-command opts)
                                   (default-inventory-command root))))
         inventory (cond
+                    (:retry opts) (failed-inventory! (get-in opts [:retry :ids]) discovered)
                     (:namespace opts) (namespace-inventory! (:namespace opts) discovered)
                     (:path opts) (path-inventory! root (:path opts) discovered)
                     :else discovered)
@@ -3842,12 +3860,63 @@
   (flush)
   (if (= :pass (:overall report)) 0 1))
 
+(defn- latest-failed-selection! [root]
+  ;; Called under the run lease: latest cannot change during selection.
+  ;; Do not fall back to an older result when the latest run is incomplete.
+  (let [runs (.toPath (io/file root ".ygg" "runs"))
+        latest (.resolve runs "latest")
+        _ (require! (Files/isSymbolicLink latest) "No published latest run to retry")
+        target (Files/readSymbolicLink latest)
+        _ (require! (and (not (.isAbsolute target)) (= 1 (.getNameCount target))
+                         (re-matches #"run-[A-Za-z0-9._-]+" (str target)))
+                    "Unsafe latest run target")
+        run (.toFile (.resolve runs target))
+        _ (real-directory! run)
+        _ (require! (Files/isRegularFile (.toPath (io/file run "jobs.edn")) no-follow)
+                    "Latest run has no regular manifest")
+        manifest (read-manifest! run)
+        _ (require! (= (str root) (:project-root manifest)) "Latest run belongs to another project")
+        _ (require! (not-any? #(= :gesso-assurance-job (get-in % [:unit :type])) (:jobs manifest))
+                    "Managed assurance requires a fresh frozen qualification, not failed-job retry")
+        report (report-data! (str run) false)]
+    (require! (and (#{:pass :fail} (:overall report)) (= (:total report) (:completed report)))
+              "Latest run is incomplete; finish it before retrying failed jobs")
+    (let [ids (mapv :id (remove #(= :passed (:status %)) (:jobs report)))
+          schedule-file (io/file run "schedule.edn")
+          workers (when (seq ids)
+                    (require! (Files/isRegularFile (.toPath schedule-file) no-follow)
+                              "Latest run has no regular schedule")
+                    (let [schedule (read-edn! (slurp schedule-file) "latest run schedule")
+                          n (:worker-count schedule)]
+                      (require! (and (= schedule-format (:format schedule))
+                                     (= 1 (:version schedule))
+                                     (= (:inventory-sha256 manifest) (:inventory-sha256 schedule))
+                                     (integer? n) (<= 1 n 256)
+                                     (= n (count (:queues schedule)) (count (:runtimes schedule))))
+                                "Latest run has an invalid worker count or schedule identity")
+                      n))]
+      {:run (str target) :ids ids :workers workers})))
+
+(defn- failed-options! [args]
+  (let [explicit? (some #{"--workers"} args)
+        opts (parse-run-options! (if explicit? args (into ["--workers" "1"] args)))]
+    (require! (not-any? opts [:scope :path :namespace :inventory-command :assurance-run])
+              "Failed-job retry accepts only --workers and timeout options")
+    (cond-> (assoc opts :failed? true)
+      (not explicit?) (dissoc :workers))))
+
 (defn- run! [opts]
   (let [root (.getCanonicalFile (io/file (System/getProperty "user.dir")))
         _ (ensure-root-basket! root)]
     (with-run-lock! root
       (fn []
-        (let [head (source-revision! root)
+        (let [opts (if (:failed? opts)
+                     (let [retry (latest-failed-selection! root)]
+                       (assoc opts :retry retry :workers (or (:workers opts) (:workers retry))))
+                     opts)]
+          (if (and (:retry opts) (empty? (get-in opts [:retry :ids])))
+            (println "SHARD FAILED: no unsuccessful jobs in" (get-in opts [:retry :run]))
+            (let [head (source-revision! root)
               gesso? (gesso-project? root)
               _ (assurance-selection/validate-selection! gesso? opts)
               _ (require! (or gesso? (and (nil? (:scope opts)) (nil? (:path opts))
@@ -3877,6 +3946,9 @@
                      "ONCE" (:duration-ms preflight) "ms"))
           (when-let [{:keys [requested resolved count]} (:selection preparation)]
             (println "SHARD NAMESPACE" requested "=>" resolved (str "(" count " jobs)")))
+          (when-let [{:keys [run ids]} (:retry opts)]
+            (println "SHARD RETRY" run (count ids) "unsuccessful jobs; includes current prerequisites")
+            (doseq [id ids] (println "SHARD RETRY JOB" id)))
           (println "SHARD PREPARED" (:job-count preparation) "jobs")
           (when (contains? opts :soft-timeout-ms)
             (let [counts (timeout-policy/coverage (:timeout-policies preparation))]
@@ -3919,7 +3991,7 @@
                                             :git-head head
                                             :preflight preflight
                                             :scope (when (and gesso? (not (:assurance-run opts))
-                                                              (not (:path opts)) (not (:namespace opts)))
+                                                              (not (:path opts)) (not (:namespace opts)) (not (:retry opts)))
                                                      (or (:scope opts) "all"))
                                             :path (:path opts)
                                             :namespace (:namespace opts)
@@ -3928,6 +4000,7 @@
                                             :inventory-sha256 (:inventory-sha256 manifest)
                                             :clones clones}
                                              (:assurance-run opts) (assoc :selection :gesso-assurance)
+                                             (:retry opts) (assoc :selection :failed :retry-of (select-keys (:retry opts) [:run :ids]))
                                              (:hard-timeout-override-ms preparation)
                                              (assoc :hard-timeout-override-ms
                                                     (:hard-timeout-override-ms preparation)
@@ -3942,7 +4015,7 @@
                       {:run run :report (complete-run-report! run manifest)})))]
             (let [exit (finish-completed-run! root opts outcome)]
               (when-not (zero? exit)
-                (System/exit exit)))))))))
+                (System/exit exit)))))))))))
 
 (defn -main [& args]
   (try
@@ -4010,10 +4083,14 @@
         ;; Omit advisory timing scans: these are not failure evidence.
         (explain-report! run-dir (report-data! run-dir false)))
 
+      "failed"
+      (run! (failed-options! (rest args)))
+
       "run"
       (if (= ["--help"] (vec (rest args)))
         (do (println "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH]")
             (println "       shard run --workers N [timeout options] --inventory COMMAND ARG ...")
+            (println "       shard failed [--workers N] [timeout options]  Retry latest completed run; default last worker count")
             (println "Timeout options:")
             (println "  --timeout DURATION       Override every selected job's hard deadline (e.g. 15m)")
             (println "  --soft-timeout DURATION  Enable adaptive prompts, with this minimum elapsed time")
