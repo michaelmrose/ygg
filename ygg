@@ -949,7 +949,7 @@
            "  ygg model [-n N]           Recursively run gesso.model JVM tests"
            "  ygg gesso.model [-n N]     Same test selection, explicit namespace"
            "  ygg gesso.live.application-preflight [-n N]"
-           "  ygg failed [-n N] [timeout options] [ROOT]  Rerun unsuccessful jobs (latest run must be complete)"
+           "  ygg failed [-n N] [timeout options] [ROOT]  Rerun all jobs without a validated pass"
            "  ygg create [-n N] [ROOT]"
            "  ygg status [--edn] [ROOT]"
            "  ygg clean [ROOT]"

@@ -97,10 +97,10 @@
                 (is (= {:status :passed} (:preflight plan)))
                 (is (= #{"current-head" ["bb" "script/gesso_test.clj" "inventory:prepared" "all"]} (set @calls)))))))))))
 
-(deftest retry-refuses-incomplete-and-unsafe-history
+(deftest retry-refuses-unsafe-history
   (fixture! [(job "a" [])] []
     (fn [root _ latest]
-      (is (thrown-with-msg? Exception #"incomplete" (gate 'latest-failed-selection! root)))
+      (is (= ["a"] (:ids (gate 'latest-failed-selection! root))))
       (Files/delete (.toPath latest))
       (is (thrown-with-msg? Exception #"No published" (gate 'latest-failed-selection! root)))
       (Files/createSymbolicLink (.toPath latest) (Paths/get "../run-fixture" (make-array String 0)) attrs)
@@ -108,6 +108,41 @@
   (fixture! [(assoc-in (job "a" []) [:unit :type] :gesso-assurance-job)] [["a" :passed]]
     (fn [root _ _]
       (is (thrown-with-msg? Exception #"Managed assurance" (gate 'latest-failed-selection! root))))))
+
+(deftest interrupted-retries-retain-every-unverified-job
+  (let [jobs [(job "passed" []) (job "failed" []) (job "claimed" [])
+              (job "ready" []) (job "waiting" ["failed"])]
+        outcomes [["passed" :passed] ["failed" :failed]]]
+    (fixture! jobs outcomes
+      (fn [root run _]
+        (.mkdir (io/file run "claims" "claimed"))
+        (spit (io/file run "logs" "claimed.log") "interrupted\n")
+        ;; A temporary result is not a published passing receipt.
+        (spit (io/file run "results" ".ready.12345678-1234-1234-1234-123456789abc.tmp")
+              "{:status :passed}")
+        (let [report (gate 'report-data! (str run) false)
+              retry (gate 'latest-failed-selection! root)
+              selected (gate 'failed-inventory! (:ids retry) (inventory jobs))]
+          (is (= :incomplete (:overall report)))
+          (is (= 2 (:completed report)))
+          (is (= {"passed" :passed "failed" :failed "claimed" :claimed-without-result
+                  "ready" :ready "waiting" :waiting}
+                 (into {} (map (juxt :id :status)) (:jobs report))))
+          (is (= ["claimed" "failed" "ready" "waiting"] (:ids retry)))
+          (is (= 2 (:workers retry)))
+          (is (= #{"claimed" "failed" "ready" "waiting"}
+                 (set (map :id (:jobs selected)))))
+          ;; A second interrupted retry must preserve the outstanding set,
+          ;; not merely the jobs that reached a terminal failure this time.
+          (fixture! (:jobs selected) [["failed" :passed] ["ready" :failed]]
+            (fn [next-root _ _]
+              (is (= ["claimed" "ready" "waiting"]
+                     (:ids (gate 'latest-failed-selection! next-root))))))
+          ;; Do not silently classify a corrupt receipt as a valid pass.
+          (let [receipt (io/file run "results" "passed.edn")]
+            (spit receipt (pr-str (assoc (clojure.edn/read-string (slurp receipt)) :exit-code 1)))
+            (is (thrown-with-msg? Exception #"Passed result has nonzero"
+                                  (gate 'latest-failed-selection! root)))))))))
 
 (deftest all-passed-is-a-noop-and-options-are-limited
   (fixture! [(job "a" [])] [["a" :passed]]

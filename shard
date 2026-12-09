@@ -3862,7 +3862,8 @@
 
 (defn- latest-failed-selection! [root]
   ;; Called under the run lease: latest cannot change during selection.
-  ;; Do not fall back to an older result when the latest run is incomplete.
+  ;; Every manifest job remains outstanding until a validated passing
+  ;; receipt exists. Interrupted retries must not lose unstarted jobs.
   (let [runs (.toPath (io/file root ".ygg" "runs"))
         latest (.resolve runs "latest")
         _ (require! (Files/isSymbolicLink latest) "No published latest run to retry")
@@ -3879,9 +3880,10 @@
         _ (require! (not-any? #(= :gesso-assurance-job (get-in % [:unit :type])) (:jobs manifest))
                     "Managed assurance requires a fresh frozen qualification, not failed-job retry")
         report (report-data! (str run) false)]
-    (require! (and (#{:pass :fail} (:overall report)) (= (:total report) (:completed report)))
-              "Latest run is incomplete; finish it before retrying failed jobs")
-    (let [ids (mapv :id (remove #(= :passed (:status %)) (:jobs report)))
+    (require! (= (:inventory-sha256 manifest) (:inventory-sha256 report))
+              "Latest report does not match its manifest")
+    (let [passed (into #{} (comp (filter #(= :passed (:status %))) (map :id)) (:jobs report))
+          ids (into [] (comp (map :id) (remove passed)) (:jobs manifest))
           schedule-file (io/file run "schedule.edn")
           workers (when (seq ids)
                     (require! (Files/isRegularFile (.toPath schedule-file) no-follow)
@@ -4090,7 +4092,7 @@
       (if (= ["--help"] (vec (rest args)))
         (do (println "Usage: shard run --workers N [--scope SCOPE | --namespace NS | --path TEST-PATH]")
             (println "       shard run --workers N [timeout options] --inventory COMMAND ARG ...")
-            (println "       shard failed [--workers N] [timeout options]  Retry latest completed run; default last worker count")
+            (println "       shard failed [--workers N] [timeout options]  Retry all jobs without a validated pass; default last worker count")
             (println "Timeout options:")
             (println "  --timeout DURATION       Override every selected job's hard deadline (e.g. 15m)")
             (println "  --soft-timeout DURATION  Enable adaptive prompts, with this minimum elapsed time")
